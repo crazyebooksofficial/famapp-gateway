@@ -49,6 +49,7 @@ export const pollerStatus = {
   lastScannedCount: 0,
   lastMatchedAt: null,
   totalMatched: 0,
+  trace: [],
 };
 
 function decodeQuotedPrintable(input) {
@@ -136,6 +137,11 @@ function isLikelyPaymentEmail({ fromText = '', subject = '' }) {
     PAYMENT_SUBJECT_HINTS.some((h) => subjLower.includes(h));
 }
 
+function pushTrace(lvl, o) {
+  const s = `${new Date().toISOString().slice(11,19)} ${lvl} ${o?.src || ''} ${o?.msg || ''}`.slice(0, 140);
+  pollerStatus.trace.push(s);
+  if (pollerStatus.trace.length > 20) pollerStatus.trace = pollerStatus.trace.slice(-20);
+}
 let sharedClient = null;
 
 async function destroySharedClient() {
@@ -158,7 +164,7 @@ async function getImapClient(user, pass) {
     port: 993,
     secure: true,
     auth: { user, pass },
-    logger: false,
+    logger: { debug: (o) => pushTrace('D', o), info: (o) => pushTrace('I', o), warn: (o) => pushTrace('W', o), error: (o) => pushTrace('E', o) },
     disableAutoIdle: true,
     connectionTimeout: 20000,
     greetingTimeout: 20000,
