@@ -12,8 +12,6 @@ const ALLOWED_SENDER_HINTS = [
   'famx',
   'famcard',
   'triotech',
-  'no-reply@fam',
-  'noreply@fam',
   'upi',
   'bank',
   'paytm',
@@ -40,8 +38,10 @@ const PAYMENT_SUBJECT_HINTS = [
 export const pollerStatus = {
   enabled: false,
   intervalSec: 8,
+  isRunning: false,
   lastPollAt: null,
   lastPollError: null,
+  lastScannedCount: 0,
   lastMatchedAt: null,
   totalMatched: 0,
 };
@@ -76,17 +76,12 @@ function stripHtml(html) {
     .trim();
 }
 
-/**
- * Extracts readable body text from a raw RFC822 message, discarding SMTP headers
- * (Delivered-To, Received, DKIM-Signature, etc.) and decoding quoted-printable/base64 parts.
- */
 function extractEmailBody(rawSource) {
   if (!rawSource) return '';
   const sepIdx = rawSource.search(/\r?\n\r?\n/);
   const headers = sepIdx >= 0 ? rawSource.slice(0, sepIdx) : '';
   const body = sepIdx >= 0 ? rawSource.slice(sepIdx).trim() : rawSource;
 
-  // Handle multipart MIME by collecting text/plain and text/html parts
   const boundaryMatch = headers.match(/boundary="?([^";\r\n]+)"?/i);
   if (boundaryMatch) {
     const parts = body.split(`--${boundaryMatch[1]}`);
@@ -104,14 +99,12 @@ function extractEmailBody(rawSource) {
         try {
           pBody = Buffer.from(pBody.replace(/\s+/g, ''), 'base64').toString('utf8');
         } catch {
-          // leave as is
+          // ignore
         }
       }
       texts.push(pHdr.includes('text/html') ? stripHtml(pBody) : pBody);
     }
-    if (texts.length) {
-      return texts.join(' ').replace(/\s+/g, ' ').trim();
-    }
+    if (texts.length) return texts.join(' ').replace(/\s+/g, ' ').trim();
   }
 
   let decoded = body;
@@ -122,7 +115,7 @@ function extractEmailBody(rawSource) {
     try {
       decoded = Buffer.from(body.replace(/\s+/g, ''), 'base64').toString('utf8');
     } catch {
-      // leave as is
+      // ignore
     }
   }
   return stripHtml(decoded);
@@ -131,15 +124,11 @@ function extractEmailBody(rawSource) {
 function isLikelyPaymentEmail({ fromText = '', subject = '' }) {
   const fromLower = fromText.toLowerCase();
   const subjLower = subject.toLowerCase();
-
-  // Always block obvious non-payment alerts
   if (subjLower.includes('monitor is down') || subjLower.includes('monitor is up') || fromLower.includes('uptimerobot')) {
     return false;
   }
-
-  const senderMatches = ALLOWED_SENDER_HINTS.some((h) => fromLower.includes(h));
-  const subjectMatches = PAYMENT_SUBJECT_HINTS.some((h) => subjLower.includes(h));
-  return senderMatches || subjectMatches;
+  return ALLOWED_SENDER_HINTS.some((h) => fromLower.includes(h)) ||
+    PAYMENT_SUBJECT_HINTS.some((h) => subjLower.includes(h));
 }
 
 export async function pollGmailOnce({ user, pass, expiryMinutes = 5 }) {
@@ -151,12 +140,13 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 5 }) {
     logger: false,
     connectionTimeout: 10000,
     greetingTimeout: 10000,
+    socketTimeout: 15000,
   });
 
-  await client.connect();
   let matchedCount = 0;
-
+  let scannedCount = 0;
   try {
+    await client.connect();
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
     const db = readDb();
     if (!Array.isArray(db.processedEmailIds)) db.processedEmailIds = [];
@@ -172,14 +162,14 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 5 }) {
       }
 
       try {
-        const uids = await client.search({ since });
+        const uids = await client.search({ since }, { uid: true });
         const recentUids = uids.slice(-25);
+        scannedCount += recentUids.length;
         if (!recentUids.length) continue;
 
-        // First fetch lightweight envelopes ONLY so already-seen emails are skipped fast
         const unseenUids = [];
         const envelopeByUid = new Map();
-        for await (const msg of client.fetch(recentUids, { envelope: true })) {
+        for await (const msg of client.fetch(recentUids, { envelope: true }, { uid: true })) {
           const msgId = msg.envelope?.messageId || `${folder}:${msg.uid}`;
           if (seenSet.has(msgId)) continue;
           const fromList = msg.envelope?.from || [];
@@ -198,8 +188,7 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 5 }) {
 
         if (!unseenUids.length) continue;
 
-        // Fetch full body ONLY for unseen payment emails
-        for await (const msg of client.fetch(unseenUids, { source: true })) {
+        for await (const msg of client.fetch(unseenUids, { source: true }, { uid: true })) {
           const meta = envelopeByUid.get(msg.uid);
           if (!meta) continue;
           const { msgId, fromText, subject, date } = meta;
@@ -251,17 +240,24 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 5 }) {
       }
     }
 
-    if (dbChanged) {
-      writeDb(db);
-    }
+    if (dbChanged) writeDb(db);
+    pollerStatus.lastScannedCount = scannedCount;
     pollerStatus.lastPollAt = new Date().toISOString();
     pollerStatus.lastPollError = null;
   } catch (err) {
     pollerStatus.lastPollAt = new Date().toISOString();
-    pollerStatus.lastPollError = err.message;
+    pollerStatus.lastPollError = err.message || String(err);
     throw err;
   } finally {
-    await client.logout().catch(() => {});
+    try {
+      await Promise.race([
+        client.logout().catch(() => {}),
+        new Promise((r) => setTimeout(r, 2000)),
+      ]);
+    } catch {
+      // ignore
+    }
+    try { client.close(); } catch { /* ignore */ }
   }
 
   return { matchedCount };
@@ -286,12 +282,18 @@ export function startEmailPoller({ expiryMinutes = 5 } = {}) {
   const run = async () => {
     if (running) return;
     running = true;
+    pollerStatus.isRunning = true;
     try {
-      await pollGmailOnce({ user, pass, expiryMinutes });
+      await Promise.race([
+        pollGmailOnce({ user, pass, expiryMinutes }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('IMAP poll timeout (25s)')), 25000)),
+      ]);
     } catch (err) {
+      pollerStatus.lastPollError = err.message || String(err);
       console.error('Email poller error:', err.message);
     } finally {
       running = false;
+      pollerStatus.isRunning = false;
     }
   };
 
