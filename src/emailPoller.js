@@ -35,21 +35,17 @@ const PAYMENT_SUBJECT_HINTS = [
 
 export const pollerStatus = {
   enabled: false,
-  intervalSec: 5,
+  intervalSec: 20,
   connected: false,
-  isRunning: false,
-  step: 'init',
-  mailboxExists: 0,
+  throttled: false,
+  backoffUntil: null,
   lastPollAt: null,
   lastPollDurationMs: 0,
   lastPollError: null,
-  lastLockError: null,
-  lastInboxError: null,
-  lastSpamError: null,
   lastScannedCount: 0,
+  mailboxExists: 0,
   lastMatchedAt: null,
   totalMatched: 0,
-  trace: [],
 };
 
 function decodeQuotedPrintable(input) {
@@ -137,12 +133,23 @@ function isLikelyPaymentEmail({ fromText = '', subject = '' }) {
     PAYMENT_SUBJECT_HINTS.some((h) => subjLower.includes(h));
 }
 
-function pushTrace(lvl, o) {
-  const s = `${new Date().toISOString().slice(11,19)} ${lvl} ${o?.src || ''} ${o?.msg || ''}`.slice(0, 140);
-  pollerStatus.trace.push(s);
-  if (pollerStatus.trace.length > 20) pollerStatus.trace = pollerStatus.trace.slice(-20);
+function hasActiveOrRecentOrder(db) {
+  const lateCutoff = Date.now() - 35 * 60 * 1000;
+  return db.orders.some(
+    (o) => o.status === 'PENDING' || (o.status === 'EXPIRED' && Date.parse(o.createdAt || '') >= lateCutoff)
+  );
 }
+
 let sharedClient = null;
+let backoffUntilMs = 0;
+
+function triggerThrottleBackoff(reason = 'Gmail [THROTTLED]') {
+  pollerStatus.throttled = true;
+  pollerStatus.lastPollError = reason;
+  backoffUntilMs = Math.max(backoffUntilMs, Date.now() + 120 * 1000);
+  pollerStatus.backoffUntil = new Date(backoffUntilMs).toISOString();
+  console.warn(`[EMAIL-POLLER] ${reason} — cooling down until ${pollerStatus.backoffUntil}`);
+}
 
 async function destroySharedClient() {
   pollerStatus.connected = false;
@@ -158,14 +165,20 @@ async function getImapClient(user, pass) {
     return sharedClient;
   }
   await destroySharedClient();
-  pollerStatus.step = 'connect';
+  const watchLog = (o) => {
+    const msg = String(o?.msg || '');
+    if (msg.includes('[THROTTLED]') || msg.includes('OVERQUOTA')) {
+      triggerThrottleBackoff('Gmail IMAP [THROTTLED] — cooling down 2m');
+    }
+  };
   const client = new ImapFlow({
     host: 'imap.gmail.com',
     port: 993,
     secure: true,
     auth: { user, pass },
-    logger: { debug: (o) => pushTrace('D', o), info: (o) => pushTrace('I', o), warn: (o) => pushTrace('W', o), error: (o) => pushTrace('E', o) },
+    logger: { debug: watchLog, info: () => {}, warn: watchLog, error: watchLog },
     disableAutoIdle: true,
+    disableCompression: true,
     connectionTimeout: 20000,
     greetingTimeout: 20000,
     socketTimeout: 45000,
@@ -190,16 +203,12 @@ async function scanFolder({ client, folder, db, seenSet, cutoffMs }) {
   let scannedCount = 0;
   let dbChanged = false;
 
-  pollerStatus.step = `lock:${folder}`;
   let lock;
   try {
-    // readOnly: true uses IMAP EXAMINE — fast and avoids Gmail SELECT lock contention
+    // readOnly: true uses IMAP EXAMINE (lightweight, never blocks Gmail clients)
     lock = await client.getMailboxLock(folder, { readOnly: true });
   } catch (err) {
-    const msg = `${folder}: ${err.message || err}`;
-    pollerStatus.lastLockError = msg;
-    if (folder === 'INBOX') pollerStatus.lastInboxError = msg;
-    else pollerStatus.lastSpamError = msg;
+    pollerStatus.lastPollError = `${folder}: ${err.message || err}`;
     return { matchedCount, scannedCount, dbChanged };
   }
 
@@ -207,11 +216,10 @@ async function scanFolder({ client, folder, db, seenSet, cutoffMs }) {
     const exists = Number(client.mailbox?.exists || 0);
     if (folder === 'INBOX') pollerStatus.mailboxExists = exists;
     if (exists <= 0) return { matchedCount, scannedCount, dbChanged };
-    const startSeq = Math.max(1, exists - 9);
-    const seqRange = `${startSeq}:${exists}`;
 
-    pollerStatus.step = `fetchAllEnv:${folder}:${seqRange}`;
-    // fetchAll avoids async generator deadlocks on single TCP socket
+    // Only inspect the 8 newest emails to keep bandwidth minimal
+    const startSeq = Math.max(1, exists - 7);
+    const seqRange = `${startSeq}:${exists}`;
     const msgs = await client.fetchAll(seqRange, { envelope: true, uid: true });
     scannedCount += msgs.length;
 
@@ -246,7 +254,6 @@ async function scanFolder({ client, folder, db, seenSet, cutoffMs }) {
       return { matchedCount, scannedCount, dbChanged };
     }
 
-    pollerStatus.step = `fetchAllBody:${folder}:${candidates.length}`;
     const bodyUids = candidates.map((c) => c.uid);
     const bodies = await client.fetchAll(bodyUids, { source: true, uid: true }, { uid: true });
     const bodyByUid = new Map(bodies.map((b) => [b.uid, b.source]));
@@ -301,38 +308,54 @@ async function scanFolder({ client, folder, db, seenSet, cutoffMs }) {
   return { matchedCount, scannedCount, dbChanged };
 }
 
-export async function pollGmailOnce({ user, pass, expiryMinutes = 5, includeSpam = true }) {
+export async function pollGmailOnce({ user, pass, expiryMinutes = 5, includeSpam = false }) {
   const t0 = Date.now();
-  const client = await getImapClient(user, pass);
   const db = readDb();
   if (!Array.isArray(db.processedEmailIds)) db.processedEmailIds = [];
   const seenSet = new Set(db.processedEmailIds);
   let dbChanged = expireOldOrders(db, expiryMinutes);
-  const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+  if (dbChanged) writeDb(db);
 
+  // Adaptive guard: if no PENDING or recent EXPIRED order exists, skip IMAP call to stay off Gmail's throttle!
+  if (!hasActiveOrRecentOrder(db)) {
+    pollerStatus.lastPollAt = new Date().toISOString();
+    pollerStatus.lastPollDurationMs = 0;
+    return { matchedCount: 0, skipped: true };
+  }
+
+  const client = await getImapClient(user, pass);
+  const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
   let matchedCount = 0;
   let scannedCount = 0;
+  dbChanged = false;
+
   const folders = includeSpam ? ['INBOX', '[Gmail]/Spam'] : ['INBOX'];
   for (const folder of folders) {
     const r = await scanFolder({ client, folder, db, seenSet, cutoffMs });
     matchedCount += r.matchedCount;
     scannedCount += r.scannedCount;
     if (r.dbChanged) dbChanged = true;
+    if (pollerStatus.throttled && Date.now() < backoffUntilMs) break;
   }
 
   if (dbChanged) writeDb(db);
   pollerStatus.lastScannedCount = scannedCount;
   pollerStatus.lastPollAt = new Date().toISOString();
   pollerStatus.lastPollDurationMs = Date.now() - t0;
-  pollerStatus.lastPollError = null;
-  pollerStatus.step = 'idle';
+  if (Date.now() >= backoffUntilMs) {
+    pollerStatus.throttled = false;
+    pollerStatus.backoffUntil = null;
+    pollerStatus.lastPollError = null;
+  }
   return { matchedCount };
 }
 
 export function startEmailPoller({ expiryMinutes = 5 } = {}) {
   const user = process.env.GMAIL_USER;
   const pass = process.env.GMAIL_APP_PASSWORD;
-  const intervalSec = Math.max(5, Number(process.env.EMAIL_POLL_SECONDS) || 6);
+  // Enforce safe floor of 15s (even if EMAIL_POLL_SECONDS=5 is set in env) so Gmail never throttles
+  const envSec = Number(process.env.EMAIL_POLL_SECONDS) || 15;
+  const intervalSec = Math.max(15, envSec);
 
   pollerStatus.intervalSec = intervalSec;
   if (!user || !pass) {
@@ -342,37 +365,33 @@ export function startEmailPoller({ expiryMinutes = 5 } = {}) {
   }
 
   pollerStatus.enabled = true;
-  console.log(`Email poller enabled (persistent IMAP fetchAll) for ${user} every ${intervalSec}s`);
+  console.log(`Email poller v3.0 enabled for ${user} (adaptive persistent IMAP, safe interval=${intervalSec}s)`);
 
   let running = false;
   let tick = 0;
-  let nextAllowedMs = 0;
   const run = async () => {
-    if (running || Date.now() < nextAllowedMs) return;
+    if (running) return;
+    if (Date.now() < backoffUntilMs) return;
     running = true;
-    pollerStatus.isRunning = true;
     tick++;
-    const includeSpam = tick === 1 || tick % 6 === 0;
+    const includeSpam = tick === 1 || tick % 3 === 0;
     try {
       await Promise.race([
         pollGmailOnce({ user, pass, expiryMinutes, includeSpam }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error(`timeout at step=${pollerStatus.step}`)), 50000)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('IMAP poll timeout (45s)')), 45000)),
       ]);
-      if (pollerStatus.lastScannedCount === 0 && pollerStatus.lastLockError) {
-        nextAllowedMs = Date.now() + 25000;
-        await destroySharedClient();
-      }
     } catch (err) {
       pollerStatus.lastPollError = err.message || String(err);
       console.error('Email poller error:', err.message);
       await destroySharedClient();
-      nextAllowedMs = Date.now() + 25000;
+      backoffUntilMs = Math.max(backoffUntilMs, Date.now() + 60 * 1000);
+      pollerStatus.backoffUntil = new Date(backoffUntilMs).toISOString();
     } finally {
       running = false;
-      pollerStatus.isRunning = false;
     }
   };
 
-  run();
+  // Delay initial poll 2s on boot so healthcheck passes instantly
+  setTimeout(run, 2000);
   setInterval(run, intervalSec * 1000);
 }
