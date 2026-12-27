@@ -5,7 +5,7 @@ import express from 'express';
 import { parseFamNotification } from './parser.js';
 import { parseWithAI } from './aiParser.js';
 import { expireOldOrders, matchOrderForTransaction, readDb, writeDb } from './store.js';
-import { notifySupabaseWebhook, pollerStatus, startEmailPoller } from './emailPoller.js';
+import { notifySupabaseWebhook, pollGmailOnce, pollerStatus, startEmailPoller } from './emailPoller.js';
 
 const app = express();
 const PORT = Number(process.env.SERVER_PORT) || Number(process.env.PORT) || 3000;
@@ -30,7 +30,7 @@ app.get('/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'famapp-gateway',
-    version: '3.2.0',
+    version: '3.3.0',
     time: new Date().toISOString(),
     emailPoller: pollerStatus,
   });
@@ -233,12 +233,24 @@ app.post('/api/webhook/notification', requireApiKey, async (req, res) => {
   });
 });
 
+app.post('/api/poll-now', requireApiKey, async (_req, res) => {
+  const user = process.env.GMAIL_USER;
+  const pass = process.env.GMAIL_APP_PASSWORD;
+  if (!user || !pass) return res.status(400).json({ ok: false, error: 'Gmail credentials not configured' });
+  try {
+    const out = await pollGmailOnce({ user, pass, expiryMinutes: ORDER_EXPIRY_MINUTES, forceScan: true });
+    return res.json({ ok: true, ...out, emailPoller: pollerStatus });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message, emailPoller: pollerStatus });
+  }
+});
+
 app.get('/api/transactions', requireApiKey, (_req, res) => {
   const db = readDb();
   res.json({ ok: true, transactions: db.transactions.slice(0, 50) });
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`FamApp Gateway v3.2.0 running on http://0.0.0.0:${PORT}`);
+  console.log(`FamApp Gateway v3.3.0 running on http://0.0.0.0:${PORT}`);
   startEmailPoller({ expiryMinutes: ORDER_EXPIRY_MINUTES });
 });
