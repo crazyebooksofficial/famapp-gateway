@@ -36,10 +36,11 @@ const PAYMENT_SUBJECT_HINTS = [
 
 export const pollerStatus = {
   enabled: false,
-  version: '3.2.0',
-  intervalSec: 10,
+  version: '3.3.0',
+  intervalSec: 20,
   connected: false,
   throttled: false,
+  lastThrottleAt: null,
   backoffUntil: null,
   lastPollAt: null,
   lastPollDurationMs: 0,
@@ -54,7 +55,7 @@ export const pollerStatus = {
 
 function pushEvent(msg) {
   pollerStatus.recentEvents.unshift({ t: new Date().toISOString(), msg: String(msg).slice(0, 140) });
-  if (pollerStatus.recentEvents.length > 10) pollerStatus.recentEvents.length = 10;
+  if (pollerStatus.recentEvents.length > 12) pollerStatus.recentEvents.length = 12;
 }
 
 function decodeQuotedPrintable(input) {
@@ -143,14 +144,12 @@ function isLikelyPaymentEmail({ fromText = '', subject = '' }) {
 }
 
 function hasActiveOrRecentOrder(db) {
-  const lateCutoff = Date.now() - 35 * 60 * 1000;
+  const lateCutoff = Date.now() - 25 * 60 * 1000;
   return db.orders.some(
     (o) => o.status === 'PENDING' || (o.status === 'EXPIRED' && Date.parse(o.createdAt || '') >= lateCutoff)
   );
 }
 
-// Push matched payment straight to Supabase famapp-payment Edge Function so the purchase
-// unlocks immediately even if the customer closed the browser or generated another QR.
 export async function notifySupabaseWebhook(order) {
   const webhookUrl = process.env.SUPABASE_WEBHOOK_URL || 'https://ikrrdcyoeyzwedebgzbn.supabase.co/functions/v1/famapp-payment';
   const apiKey = process.env.API_KEY || '';
@@ -169,7 +168,7 @@ export async function notifySupabaseWebhook(order) {
     late_payment: Boolean(order.latePayment),
   });
 
-  const delays = [0, 3000, 8000];
+  const delays = [0, 2500, 7000];
   for (let i = 0; i < delays.length; i++) {
     if (delays[i] > 0) await new Promise((r) => setTimeout(r, delays[i]));
     try {
@@ -199,18 +198,8 @@ export async function notifySupabaseWebhook(order) {
 let sharedClient = null;
 let inboxLock = null;
 let lastKnownInboxExists = -1;
-let lastScanCountLimit = 10;
-let backoffUntilMs = 0;
 let lastFullScanAtMs = 0;
-
-function triggerThrottleBackoff(reason = 'Gmail [THROTTLED]') {
-  pollerStatus.throttled = true;
-  pollerStatus.lastPollError = reason;
-  backoffUntilMs = Math.max(backoffUntilMs, Date.now() + 90 * 1000);
-  pollerStatus.backoffUntil = new Date(backoffUntilMs).toISOString();
-  pushEvent(reason);
-  console.warn(`[EMAIL-POLLER] ${reason} — cooling down until ${pollerStatus.backoffUntil}`);
-}
+let backoffUntilMs = 0;
 
 async function destroySharedClient() {
   pollerStatus.connected = false;
@@ -231,12 +220,19 @@ async function getInboxClientAndLock(user, pass) {
     return sharedClient;
   }
   await destroySharedClient();
+
+  // IMPORTANT: Gmail frequently includes informational [THROTTLED] tags on responses.
+  // Do NOT abort or close/reconnect when we see [THROTTLED] — doing so creates an
+  // infinite reconnect storm that freezes polling forever! Just record telemetry and let
+  // the command finish patiently.
   const watchLog = (o) => {
     const msg = String(o?.msg || '');
     if (msg.includes('[THROTTLED]') || msg.includes('OVERQUOTA')) {
-      triggerThrottleBackoff('Gmail IMAP [THROTTLED] — cooling down 90s');
+      pollerStatus.throttled = true;
+      pollerStatus.lastThrottleAt = new Date().toISOString();
     }
   };
+
   const client = new ImapFlow({
     host: 'imap.gmail.com',
     port: 993,
@@ -245,9 +241,9 @@ async function getInboxClientAndLock(user, pass) {
     logger: { debug: watchLog, info: () => {}, warn: watchLog, error: watchLog },
     disableAutoIdle: true,
     disableCompression: true,
-    connectionTimeout: 20000,
-    greetingTimeout: 20000,
-    socketTimeout: 60000,
+    connectionTimeout: 30000,
+    greetingTimeout: 30000,
+    socketTimeout: 120000,
   });
   client.on('error', (err) => {
     pollerStatus.lastPollError = `socket: ${err.message}`;
@@ -265,7 +261,8 @@ async function getInboxClientAndLock(user, pass) {
   sharedClient = client;
   inboxLock = lock;
   pollerStatus.connected = true;
-  lastKnownInboxExists = -1; // Force one clean envelope check after fresh connect
+  lastKnownInboxExists = -1;
+  pushEvent('IMAP connected (persistent EXAMINE INBOX)');
   return client;
 }
 
@@ -281,7 +278,6 @@ async function scanSelectedFolder({ client, folder, db, seenSet, cutoffMs, maxCh
 
   const startSeq = Math.max(1, exists - (maxCheck - 1));
   const seqRange = `${startSeq}:${exists}`;
-  // Step 1: Lightweight envelope-only fetch (tiny bandwidth — avoids Gmail [THROTTLED]!)
   const msgs = await client.fetchAll(seqRange, { envelope: true, uid: true });
   scannedCount += msgs.length;
 
@@ -320,11 +316,9 @@ async function scanSelectedFolder({ client, folder, db, seenSet, cutoffMs, maxCh
     }
     dbChanged = true;
 
-    // Step 2: Try parsing straight from subject first (0 extra IMAP bytes!)
     let cleanBody = '';
     let parsed = parseFamNotification({ title: c.subject, text: '' });
 
-    // Step 3: Only fetch the raw email source if subject alone didn't give us a valid credit + amount!
     if (!parsed) {
       try {
         const fetched = await client.fetchOne(c.uid, { source: true }, { uid: true });
@@ -368,7 +362,7 @@ async function scanSelectedFolder({ client, folder, db, seenSet, cutoffMs, maxCh
       pushEvent(`MATCHED ${matchedOrder.orderId} <- ₹${transaction.amount}`);
       console.log(`[AUTO-MATCH] ${matchedOrder.orderId} <- ₹${transaction.amount} (${c.subject})`);
     } else {
-      pushEvent(`unmatched tx ₹${transaction.amount}: ${c.subject}`);
+      pushEvent(`tx ₹${transaction.amount} (no pending order): ${c.subject}`);
     }
 
     db.transactions.unshift(transaction);
@@ -378,7 +372,7 @@ async function scanSelectedFolder({ client, folder, db, seenSet, cutoffMs, maxCh
   return { matchedCount, scannedCount, dbChanged, matchedOrders };
 }
 
-export async function pollGmailOnce({ user, pass, expiryMinutes = 5, forceScan = false, includeSpam = false }) {
+export async function pollGmailOnce({ user, pass, expiryMinutes = 5, forceScan = false }) {
   const t0 = Date.now();
   const db = readDb();
   if (!Array.isArray(db.processedEmailIds)) db.processedEmailIds = [];
@@ -386,7 +380,6 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 5, forceScan =
   let dbChanged = expireOldOrders(db, expiryMinutes);
   if (dbChanged) writeDb(db);
 
-  // Adaptive guard: if no PENDING or recent EXPIRED order exists, skip IMAP calls completely!
   if (!hasActiveOrRecentOrder(db) && !forceScan) {
     pollerStatus.lastPollAt = new Date().toISOString();
     pollerStatus.lastPollDurationMs = 0;
@@ -394,7 +387,6 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 5, forceScan =
   }
 
   const client = await getInboxClientAndLock(user, pass);
-  // Single tiny NOOP updates client.mailbox.exists with ~10 bytes of bandwidth!
   await client.noop();
   const currentExists = Number(client.mailbox?.exists || 0);
   pollerStatus.mailboxExists = currentExists;
@@ -403,92 +395,51 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 5, forceScan =
     forceScan ||
     lastKnownInboxExists === -1 ||
     currentExists !== lastKnownInboxExists ||
-    Date.now() - lastFullScanAtMs > 90 * 1000;
+    Date.now() - lastFullScanAtMs > 180 * 1000;
 
-  if (!needEnvelopeScan && !includeSpam) {
+  if (!needEnvelopeScan) {
     pollerStatus.lastPollAt = new Date().toISOString();
     pollerStatus.lastPollDurationMs = Date.now() - t0;
-    if (Date.now() >= backoffUntilMs) {
+    pollerStatus.lastPollError = null;
+    if (pollerStatus.lastThrottleAt && Date.now() - Date.parse(pollerStatus.lastThrottleAt) > 120_000) {
       pollerStatus.throttled = false;
-      pollerStatus.backoffUntil = null;
-      pollerStatus.lastPollError = null;
     }
-    return { matchedCount: 0, noopOnly: true };
+    return { matchedCount: 0, noopOnly: true, mailboxExists: currentExists };
   }
 
   const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
-  let matchedCount = 0;
-  let scannedCount = 0;
-  const allMatchedOrders = [];
-  dbChanged = false;
+  const r = await scanSelectedFolder({
+    client,
+    folder: 'INBOX',
+    db,
+    seenSet,
+    cutoffMs,
+    maxCheck: lastKnownInboxExists === -1 || forceScan ? 8 : 5,
+  });
 
-  if (needEnvelopeScan) {
-    const r = await scanSelectedFolder({
-      client,
-      folder: 'INBOX',
-      db,
-      seenSet,
-      cutoffMs,
-      maxCheck: lastKnownInboxExists === -1 ? lastScanCountLimit : 5,
-    });
-    matchedCount += r.matchedCount;
-    scannedCount += r.scannedCount;
-    allMatchedOrders.push(...r.matchedOrders);
-    if (r.dbChanged) dbChanged = true;
-    lastKnownInboxExists = currentExists;
-    lastFullScanAtMs = Date.now();
-  }
+  lastKnownInboxExists = currentExists;
+  lastFullScanAtMs = Date.now();
+  if (r.dbChanged) writeDb(db);
 
-  // Only inspect Spam rarely (never while throttled) using a separate temporary lock
-  if (includeSpam && !(pollerStatus.throttled && Date.now() < backoffUntilMs)) {
-    if (inboxLock) {
-      try { inboxLock.release(); } catch { /* ignore */ }
-      inboxLock = null;
-    }
-    let spamLock;
-    try {
-      spamLock = await client.getMailboxLock('[Gmail]/Spam', { readOnly: true });
-      const rs = await scanSelectedFolder({ client, folder: '[Gmail]/Spam', db, seenSet, cutoffMs, maxCheck: 4 });
-      matchedCount += rs.matchedCount;
-      scannedCount += rs.scannedCount;
-      allMatchedOrders.push(...rs.matchedOrders);
-      if (rs.dbChanged) dbChanged = true;
-    } catch {
-      // ignore missing Spam folder
-    } finally {
-      if (spamLock) { try { spamLock.release(); } catch { /* ignore */ } }
-      try {
-        inboxLock = await client.getMailboxLock('INBOX', { readOnly: true });
-      } catch {
-        await destroySharedClient();
-      }
-    }
-  }
-
-  if (dbChanged) writeDb(db);
-
-  // Immediately push all matched orders to Supabase via secure server-to-server webhook!
-  for (const mo of allMatchedOrders) {
+  for (const mo of r.matchedOrders) {
     await notifySupabaseWebhook(mo);
   }
 
-  pollerStatus.lastScannedCount = scannedCount;
+  pollerStatus.lastScannedCount = r.scannedCount;
   pollerStatus.lastPollAt = new Date().toISOString();
   pollerStatus.lastPollDurationMs = Date.now() - t0;
-  if (Date.now() >= backoffUntilMs) {
+  pollerStatus.lastPollError = null;
+  if (pollerStatus.lastThrottleAt && Date.now() - Date.parse(pollerStatus.lastThrottleAt) > 120_000) {
     pollerStatus.throttled = false;
-    pollerStatus.backoffUntil = null;
-    pollerStatus.lastPollError = null;
   }
-  return { matchedCount };
+  return { matchedCount: r.matchedCount, scannedCount: r.scannedCount, mailboxExists: currentExists };
 }
 
 export function startEmailPoller({ expiryMinutes = 5 } = {}) {
   const user = process.env.GMAIL_USER;
   const pass = process.env.GMAIL_APP_PASSWORD;
-  // Persistent EXAMINE + NOOP uses ~10 bytes/poll, so 10s is super safe & fast (<10s verification!)
-  const envSec = Number(process.env.EMAIL_POLL_SECONDS) || 10;
-  const intervalSec = Math.max(10, envSec);
+  const envSec = Number(process.env.EMAIL_POLL_SECONDS) || 20;
+  const intervalSec = Math.max(15, envSec);
 
   pollerStatus.intervalSec = intervalSec;
   if (!user || !pass) {
@@ -498,33 +449,31 @@ export function startEmailPoller({ expiryMinutes = 5 } = {}) {
   }
 
   pollerStatus.enabled = true;
-  console.log(`Email poller v3.2.0 enabled for ${user} (persistent EXAMINE+NOOP, interval=${intervalSec}s, webhook push ON)`);
+  console.log(`Email poller v3.3.0 enabled for ${user} (no-deadlock persistent IMAP, interval=${intervalSec}s)`);
 
   let running = false;
-  let lastSpamCheckMs = 0;
   const run = async () => {
     if (running) return;
     if (Date.now() < backoffUntilMs) return;
     running = true;
-    const includeSpam = Date.now() - lastSpamCheckMs > 5 * 60 * 1000;
     try {
       await Promise.race([
-        pollGmailOnce({ user, pass, expiryMinutes, includeSpam }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('IMAP poll timeout (60s)')), 60000)),
+        pollGmailOnce({ user, pass, expiryMinutes }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('IMAP poll timeout (120s)')), 120000)),
       ]);
-      if (includeSpam) lastSpamCheckMs = Date.now();
     } catch (err) {
       pollerStatus.lastPollError = err.message || String(err);
       pushEvent(`poll err: ${err.message}`);
       console.error('Email poller error:', err.message);
       await destroySharedClient();
-      backoffUntilMs = Math.max(backoffUntilMs, Date.now() + 45 * 1000);
+      // Only short 30s pause on actual socket error/disconnect (never on Gmail warning tags)
+      backoffUntilMs = Date.now() + 30 * 1000;
       pollerStatus.backoffUntil = new Date(backoffUntilMs).toISOString();
     } finally {
       running = false;
     }
   };
 
-  setTimeout(run, 2000);
+  setTimeout(run, 3000);
   setInterval(run, intervalSec * 1000);
 }
