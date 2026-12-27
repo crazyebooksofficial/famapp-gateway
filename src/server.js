@@ -26,20 +26,21 @@ function requireApiKey(req, res, next) {
   return next();
 }
 
-// Health check with poller telemetry
 app.get('/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'famapp-gateway',
-    version: '2.1.0',
+    version: '3.1.0',
     time: new Date().toISOString(),
     emailPoller: pollerStatus,
   });
 });
 
-// 1. Create a payment order / session (5-min expiry, expires old PENDING for same deviceId)
+// 1. Create a payment order / session (5-min expiry)
+// Reuses an active PENDING session for the same deviceId + purchaseId + amount unless forceNew is true
+// so accidental double-clicks/re-opens never prematurely expire the user's live QR session!
 app.post('/api/orders', requireApiKey, (req, res) => {
-  const { amount, note = '', metadata = {}, uniquePaise = true, deviceId = null } = req.body || {};
+  const { amount, note = '', metadata = {}, uniquePaise = true, deviceId = null, forceNew = false } = req.body || {};
   const parsedAmount = Number(amount);
 
   if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
@@ -48,18 +49,37 @@ app.post('/api/orders', requireApiKey, (req, res) => {
 
   const db = readDb();
   expireOldOrders(db, ORDER_EXPIRY_MINUTES);
+  const baseAmount = Math.round(parsedAmount * 100) / 100;
+  const purchaseId = metadata?.purchaseId || null;
+  const nowIso = new Date().toISOString();
+
+  if (!forceNew && deviceId) {
+    const existing = db.orders.find(
+      (o) =>
+        o.status === 'PENDING' &&
+        o.deviceId === deviceId &&
+        Math.abs(Number(o.baseAmount ?? o.amount) - baseAmount) < 0.01 &&
+        (!purchaseId || o.metadata?.purchaseId === purchaseId) &&
+        Date.parse(o.expiresAt || '') > Date.now() + 20_000
+    );
+    if (existing) {
+      return res.status(200).json({ ok: true, reused: true, serverTime: nowIso, order: existing });
+    }
+  }
 
   if (deviceId) {
     for (const o of db.orders) {
       if (o.status === 'PENDING' && o.deviceId === deviceId) {
-        o.status = 'EXPIRED';
+        // Only expire if explicitly forced OR older than 30s (prevents race/double-tap instant expiry)
+        const ageMs = Date.now() - Date.parse(o.createdAt || '');
+        if (forceNew || ageMs > 30_000) {
+          o.status = 'EXPIRED';
+        }
       }
     }
   }
 
-  const baseAmount = Math.round(parsedAmount * 100) / 100;
   let finalAmount = baseAmount;
-
   if (uniquePaise) {
     const activeAmounts = new Set(
       db.orders.filter((o) => o.status === 'PENDING').map((o) => Number(o.amount).toFixed(2))
@@ -105,10 +125,9 @@ app.post('/api/orders', requireApiKey, (req, res) => {
   db.orders.unshift(order);
   writeDb(db);
 
-  return res.status(201).json({ ok: true, order });
+  return res.status(201).json({ ok: true, serverTime: new Date(createdAtMs).toISOString(), order });
 });
 
-// 2. Check order / session status
 app.get('/api/orders/:orderId', (req, res) => {
   const db = readDb();
   if (expireOldOrders(db, ORDER_EXPIRY_MINUTES)) {
@@ -122,6 +141,7 @@ app.get('/api/orders/:orderId', (req, res) => {
 
   return res.json({
     ok: true,
+    serverTime: new Date().toISOString(),
     orderId: order.orderId,
     sessionId: order.sessionId || order.orderId,
     status: order.status,
@@ -135,7 +155,6 @@ app.get('/api/orders/:orderId', (req, res) => {
   });
 });
 
-// 3. Cancel an active payment session permanently
 app.post('/api/orders/:orderId/cancel', (req, res) => {
   const db = readDb();
   const order = db.orders.find((o) => o.orderId === req.params.orderId);
@@ -158,16 +177,14 @@ app.post('/api/orders/:orderId/cancel', (req, res) => {
   });
 });
 
-// 4. List recent orders (protected)
 app.get('/api/orders', requireApiKey, (_req, res) => {
   const db = readDb();
   if (expireOldOrders(db, ORDER_EXPIRY_MINUTES)) {
     writeDb(db);
   }
-  res.json({ ok: true, orders: db.orders.slice(0, 50) });
+  res.json({ ok: true, serverTime: new Date().toISOString(), orders: db.orders.slice(0, 50) });
 });
 
-// 5. Webhook for MacroDroid / Tasker / Android Notification Listener
 app.post('/api/webhook/notification', requireApiKey, async (req, res) => {
   const { title = '', text = '', packageName = '' } = req.body || {};
 
@@ -212,13 +229,12 @@ app.post('/api/webhook/notification', requireApiKey, async (req, res) => {
   });
 });
 
-// 6. List recent received transactions (protected)
 app.get('/api/transactions', requireApiKey, (_req, res) => {
   const db = readDb();
   res.json({ ok: true, transactions: db.transactions.slice(0, 50) });
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`FamApp Gateway v2.1.0 running on http://0.0.0.0:${PORT}`);
+  console.log(`FamApp Gateway v3.1.0 running on http://0.0.0.0:${PORT}`);
   startEmailPoller({ expiryMinutes: ORDER_EXPIRY_MINUTES });
 });

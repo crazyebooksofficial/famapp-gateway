@@ -181,7 +181,7 @@ async function getImapClient(user, pass) {
     disableCompression: true,
     connectionTimeout: 20000,
     greetingTimeout: 20000,
-    socketTimeout: 45000,
+    socketTimeout: 75000,
   });
   client.on('error', (err) => {
     pollerStatus.lastPollError = `socket: ${err.message}`;
@@ -254,9 +254,7 @@ async function scanFolder({ client, folder, db, seenSet, cutoffMs }) {
       return { matchedCount, scannedCount, dbChanged };
     }
 
-    const bodyUids = candidates.map((c) => c.uid);
-    const bodies = await client.fetchAll(bodyUids, { source: true, uid: true }, { uid: true });
-    const bodyByUid = new Map(bodies.map((b) => [b.uid, b.source]));
+    const bodyByUid = new Map(msgs.map((m) => [m.uid, m.source]));
 
     for (const c of candidates) {
       db.processedEmailIds.push(c.msgId);
@@ -378,7 +376,7 @@ export function startEmailPoller({ expiryMinutes = 5 } = {}) {
     try {
       await Promise.race([
         pollGmailOnce({ user, pass, expiryMinutes, includeSpam }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('IMAP poll timeout (45s)')), 45000)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('IMAP poll timeout (90s)')), 90000)),
       ]);
     } catch (err) {
       pollerStatus.lastPollError = err.message || String(err);
