@@ -44,6 +44,8 @@ export const pollerStatus = {
   lastPollDurationMs: 0,
   lastPollError: null,
   lastLockError: null,
+  lastInboxError: null,
+  lastSpamError: null,
   lastScannedCount: 0,
   lastMatchedAt: null,
   totalMatched: 0,
@@ -158,9 +160,9 @@ async function getImapClient(user, pass) {
     auth: { user, pass },
     logger: false,
     disableAutoIdle: true,
-    connectionTimeout: 12000,
-    greetingTimeout: 12000,
-    socketTimeout: 20000,
+    connectionTimeout: 20000,
+    greetingTimeout: 20000,
+    socketTimeout: 45000,
   });
   client.on('error', (err) => {
     pollerStatus.lastPollError = `socket: ${err.message}`;
@@ -185,9 +187,13 @@ async function scanFolder({ client, folder, db, seenSet, cutoffMs }) {
   pollerStatus.step = `lock:${folder}`;
   let lock;
   try {
-    lock = await client.getMailboxLock(folder);
+    // readOnly: true uses IMAP EXAMINE — fast and avoids Gmail SELECT lock contention
+    lock = await client.getMailboxLock(folder, { readOnly: true });
   } catch (err) {
-    pollerStatus.lastLockError = `${folder}: ${err.message || err}`;
+    const msg = `${folder}: ${err.message || err}`;
+    pollerStatus.lastLockError = msg;
+    if (folder === 'INBOX') pollerStatus.lastInboxError = msg;
+    else pollerStatus.lastSpamError = msg;
     return { matchedCount, scannedCount, dbChanged };
   }
 
@@ -340,11 +346,11 @@ export function startEmailPoller({ expiryMinutes = 5 } = {}) {
     running = true;
     pollerStatus.isRunning = true;
     tick++;
-    const includeSpam = tick === 1 || tick % 4 === 0;
+    const includeSpam = tick === 1 || tick % 6 === 0;
     try {
       await Promise.race([
         pollGmailOnce({ user, pass, expiryMinutes, includeSpam }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error(`timeout at step=${pollerStatus.step}`)), 30000)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error(`timeout at step=${pollerStatus.step}`)), 50000)),
       ]);
       if (pollerStatus.lastScannedCount === 0 && pollerStatus.lastLockError) {
         nextAllowedMs = Date.now() + 25000;
