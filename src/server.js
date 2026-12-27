@@ -5,7 +5,7 @@ import express from 'express';
 import { parseFamNotification } from './parser.js';
 import { parseWithAI } from './aiParser.js';
 import { expireOldOrders, matchOrderForTransaction, readDb, writeDb } from './store.js';
-import { pollerStatus, startEmailPoller } from './emailPoller.js';
+import { notifySupabaseWebhook, pollerStatus, startEmailPoller } from './emailPoller.js';
 
 const app = express();
 const PORT = Number(process.env.SERVER_PORT) || Number(process.env.PORT) || 3000;
@@ -30,7 +30,7 @@ app.get('/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'famapp-gateway',
-    version: '3.1.0',
+    version: '3.2.0',
     time: new Date().toISOString(),
     emailPoller: pollerStatus,
   });
@@ -220,6 +220,10 @@ app.post('/api/webhook/notification', requireApiKey, async (req, res) => {
   db.transactions.unshift(transaction);
   writeDb(db);
 
+  if (matchedOrder) {
+    notifySupabaseWebhook(matchedOrder).catch(() => {});
+  }
+
   return res.json({
     ok: true,
     matched: Boolean(matchedOrder),
@@ -235,6 +239,6 @@ app.get('/api/transactions', requireApiKey, (_req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`FamApp Gateway v3.1.0 running on http://0.0.0.0:${PORT}`);
+  console.log(`FamApp Gateway v3.2.0 running on http://0.0.0.0:${PORT}`);
   startEmailPoller({ expiryMinutes: ORDER_EXPIRY_MINUTES });
 });
