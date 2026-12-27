@@ -5,7 +5,7 @@ import express from 'express';
 import { parseFamNotification } from './parser.js';
 import { parseWithAI } from './aiParser.js';
 import { expireOldOrders, matchOrderForTransaction, readDb, writeDb } from './store.js';
-import { startEmailPoller } from './emailPoller.js';
+import { pollerStatus, startEmailPoller } from './emailPoller.js';
 
 const app = express();
 const PORT = Number(process.env.SERVER_PORT) || Number(process.env.PORT) || 3000;
@@ -26,9 +26,15 @@ function requireApiKey(req, res, next) {
   return next();
 }
 
-// Health check
+// Health check with poller telemetry
 app.get('/health', (_req, res) => {
-  res.json({ ok: true, service: 'famapp-gateway', time: new Date().toISOString() });
+  res.json({
+    ok: true,
+    service: 'famapp-gateway',
+    version: '2.1.0',
+    time: new Date().toISOString(),
+    emailPoller: pollerStatus,
+  });
 });
 
 // 1. Create a payment order / session (5-min expiry, expires old PENDING for same deviceId)
@@ -43,7 +49,6 @@ app.post('/api/orders', requireApiKey, (req, res) => {
   const db = readDb();
   expireOldOrders(db, ORDER_EXPIRY_MINUTES);
 
-  // Expire any previous PENDING session for the same deviceId when user clicks again
   if (deviceId) {
     for (const o of db.orders) {
       if (o.status === 'PENDING' && o.deviceId === deviceId) {
@@ -57,9 +62,8 @@ app.post('/api/orders', requireApiKey, (req, res) => {
 
   if (uniquePaise) {
     const activeAmounts = new Set(
-      db.orders.filter((o) => o.status === 'PENDING').map((o) => o.amount.toFixed(2))
+      db.orders.filter((o) => o.status === 'PENDING').map((o) => Number(o.amount).toFixed(2))
     );
-    // Use exact baseAmount first; only add unique paise (.01 - .99) if another PENDING session already uses it
     for (let p = 0; p <= 99; p++) {
       const candidate = Math.round((baseAmount + p / 100) * 100) / 100;
       if (!activeAmounts.has(candidate.toFixed(2))) {
@@ -104,7 +108,7 @@ app.post('/api/orders', requireApiKey, (req, res) => {
   return res.status(201).json({ ok: true, order });
 });
 
-// 2. Check order / session status (poll this to know "paise aa gaye")
+// 2. Check order / session status
 app.get('/api/orders/:orderId', (req, res) => {
   const db = readDb();
   if (expireOldOrders(db, ORDER_EXPIRY_MINUTES)) {
@@ -163,7 +167,7 @@ app.get('/api/orders', requireApiKey, (_req, res) => {
   res.json({ ok: true, orders: db.orders.slice(0, 50) });
 });
 
-// 4. Webhook for MacroDroid / Tasker / Android Notification Listener
+// 5. Webhook for MacroDroid / Tasker / Android Notification Listener
 app.post('/api/webhook/notification', requireApiKey, async (req, res) => {
   const { title = '', text = '', packageName = '' } = req.body || {};
 
@@ -188,15 +192,14 @@ app.post('/api/webhook/notification', requireApiKey, async (req, res) => {
     amount: parsed.amount,
     sender: parsed.sender,
     utr: parsed.utr,
+    orderHint: parsed.orderHint || null,
     packageName,
     raw: parsed.raw,
     receivedAt: new Date().toISOString(),
     matchedOrderId: null,
   };
 
-  // Match PENDING order first, or recently EXPIRED order (latePayment)
   const matchedOrder = matchOrderForTransaction(db, transaction);
-
   db.transactions.unshift(transaction);
   writeDb(db);
 
@@ -209,13 +212,13 @@ app.post('/api/webhook/notification', requireApiKey, async (req, res) => {
   });
 });
 
-// 5. List recent received transactions (protected)
+// 6. List recent received transactions (protected)
 app.get('/api/transactions', requireApiKey, (_req, res) => {
   const db = readDb();
   res.json({ ok: true, transactions: db.transactions.slice(0, 50) });
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`FamApp Gateway running on http://0.0.0.0:${PORT}`);
+  console.log(`FamApp Gateway v2.1.0 running on http://0.0.0.0:${PORT}`);
   startEmailPoller({ expiryMinutes: ORDER_EXPIRY_MINUTES });
 });
