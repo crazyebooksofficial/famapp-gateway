@@ -43,6 +43,7 @@ export const pollerStatus = {
   lastPollAt: null,
   lastPollDurationMs: 0,
   lastPollError: null,
+  lastLockError: null,
   lastScannedCount: 0,
   lastMatchedAt: null,
   totalMatched: 0,
@@ -185,7 +186,8 @@ async function scanFolder({ client, folder, db, seenSet, cutoffMs }) {
   let lock;
   try {
     lock = await client.getMailboxLock(folder);
-  } catch {
+  } catch (err) {
+    pollerStatus.lastLockError = `${folder}: ${err.message || err}`;
     return { matchedCount, scannedCount, dbChanged };
   }
 
@@ -332,21 +334,27 @@ export function startEmailPoller({ expiryMinutes = 5 } = {}) {
 
   let running = false;
   let tick = 0;
+  let nextAllowedMs = 0;
   const run = async () => {
-    if (running) return;
+    if (running || Date.now() < nextAllowedMs) return;
     running = true;
     pollerStatus.isRunning = true;
     tick++;
-    const includeSpam = tick === 1 || tick % 3 === 0;
+    const includeSpam = tick === 1 || tick % 4 === 0;
     try {
       await Promise.race([
         pollGmailOnce({ user, pass, expiryMinutes, includeSpam }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error(`timeout at step=${pollerStatus.step}`)), 20000)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error(`timeout at step=${pollerStatus.step}`)), 30000)),
       ]);
+      if (pollerStatus.lastScannedCount === 0 && pollerStatus.lastLockError) {
+        nextAllowedMs = Date.now() + 25000;
+        await destroySharedClient();
+      }
     } catch (err) {
       pollerStatus.lastPollError = err.message || String(err);
       console.error('Email poller error:', err.message);
       await destroySharedClient();
+      nextAllowedMs = Date.now() + 25000;
     } finally {
       running = false;
       pollerStatus.isRunning = false;
