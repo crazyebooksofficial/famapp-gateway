@@ -39,6 +39,7 @@ export const pollerStatus = {
   connected: false,
   isRunning: false,
   step: 'init',
+  mailboxExists: 0,
   lastPollAt: null,
   lastPollDurationMs: 0,
   lastPollError: null,
@@ -155,6 +156,7 @@ async function getImapClient(user, pass) {
     secure: true,
     auth: { user, pass },
     logger: false,
+    disableAutoIdle: true,
     connectionTimeout: 12000,
     greetingTimeout: 12000,
     socketTimeout: 20000,
@@ -189,14 +191,18 @@ async function scanFolder({ client, folder, db, seenSet, cutoffMs }) {
 
   try {
     const exists = Number(client.mailbox?.exists || 0);
+    if (folder === 'INBOX') pollerStatus.mailboxExists = exists;
     if (exists <= 0) return { matchedCount, scannedCount, dbChanged };
-    const startSeq = Math.max(1, exists - 14);
+    const startSeq = Math.max(1, exists - 9);
     const seqRange = `${startSeq}:${exists}`;
 
-    pollerStatus.step = `fetchEnv:${folder}`;
+    pollerStatus.step = `fetchAllEnv:${folder}:${seqRange}`;
+    // fetchAll avoids async generator deadlocks on single TCP socket
+    const msgs = await client.fetchAll(seqRange, { envelope: true, uid: true });
+    scannedCount += msgs.length;
+
     const candidates = [];
-    for await (const msg of client.fetch(seqRange, { envelope: true, uid: true })) {
-      scannedCount++;
+    for (const msg of msgs) {
       const msgId = msg.envelope?.messageId || `${folder}:${msg.uid}`;
       if (seenSet.has(msgId)) continue;
 
@@ -226,18 +232,21 @@ async function scanFolder({ client, folder, db, seenSet, cutoffMs }) {
       return { matchedCount, scannedCount, dbChanged };
     }
 
-    pollerStatus.step = `fetchBody:${folder}`;
+    pollerStatus.step = `fetchAllBody:${folder}:${candidates.length}`;
+    const bodyUids = candidates.map((c) => c.uid);
+    const bodies = await client.fetchAll(bodyUids, { source: true, uid: true }, { uid: true });
+    const bodyByUid = new Map(bodies.map((b) => [b.uid, b.source]));
+
     for (const c of candidates) {
-      const msg = await client.fetchOne(c.uid, { source: true }, { uid: true });
       db.processedEmailIds.push(c.msgId);
       seenSet.add(c.msgId);
       if (db.processedEmailIds.length > 500) {
         db.processedEmailIds = db.processedEmailIds.slice(-300);
       }
       dbChanged = true;
-      if (!msg?.source) continue;
 
-      const rawSource = msg.source.toString('utf8');
+      const rawBuf = bodyByUid.get(c.uid);
+      const rawSource = rawBuf ? rawBuf.toString('utf8') : '';
       const cleanBody = extractEmailBody(rawSource).slice(0, 4000);
 
       let parsed = parseFamNotification({ title: c.subject, text: cleanBody });
@@ -319,7 +328,7 @@ export function startEmailPoller({ expiryMinutes = 5 } = {}) {
   }
 
   pollerStatus.enabled = true;
-  console.log(`Email poller enabled (persistent IMAP) for ${user} every ${intervalSec}s`);
+  console.log(`Email poller enabled (persistent IMAP fetchAll) for ${user} every ${intervalSec}s`);
 
   let running = false;
   let tick = 0;
@@ -332,7 +341,7 @@ export function startEmailPoller({ expiryMinutes = 5 } = {}) {
     try {
       await Promise.race([
         pollGmailOnce({ user, pass, expiryMinutes, includeSpam }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error(`timeout at step=${pollerStatus.step}`)), 25000)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error(`timeout at step=${pollerStatus.step}`)), 20000)),
       ]);
     } catch (err) {
       pollerStatus.lastPollError = err.message || String(err);
