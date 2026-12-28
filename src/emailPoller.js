@@ -182,7 +182,7 @@ async function callEdge(body) {
  * authoritative session list, so we ask it.
  */
 export async function findSessionInSupabase(amount) {
-  const res = await callEdge({ action: 'find_session', amount: Number(amount) });
+  const res = await callEdge({ action: 'find_session', amount: Number(amount), window_minutes: 1440 });
   const session = res?.data?.session;
   if (!res?.ok || !session?.gateway_order_id || !session?.purchase_id) return null;
   return session;
@@ -467,11 +467,10 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 5, forceScan =
   let dbChanged = expireOldOrders(db, expiryMinutes);
   if (dbChanged) writeDb(db);
 
-  if (!hasActiveOrRecentOrder(db) && !forceScan) {
-    console.log(`[POLL-SKIP] no active or recent order, not scanning mailbox (orders=${(db.orders || []).length})`);
-    pollerStatus.lastPollAt = new Date().toISOString();
-    pollerStatus.lastPollDurationMs = 0;
-    return { matchedCount: 0, skipped: true };
+  // Always scan the mailbox. A restart wipes our local order book, so holding
+  // nothing pending is exactly the state in which a real payment would be lost.
+  if (!hasActiveOrRecentOrder(db)) {
+    console.log(`[POLL-SCAN] no local orders, scanning anyway (orders=${(db.orders || []).length})`);
   }
 
   const client = await getInboxClientAndLock(user, pass);
