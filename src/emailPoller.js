@@ -426,6 +426,7 @@ async function scanSelectedFolder({ client, folder, db, seenSet, cutoffMs, maxCh
       matchedOrderId: null,
     };
 
+    console.log(`[PAYMENT] tx ${transaction.amount} utr=${transaction.utr || '-'} emailAt=${transaction.emailAt} subj="${String(c.subject).slice(0, 70)}" pendingLocal=${(db.orders || []).filter((o) => o.status === 'PENDING').length}`);
     const matchedOrder = matchOrderForTransaction(db, transaction);
     if (matchedOrder) {
       matchedCount++;
@@ -445,6 +446,8 @@ async function scanSelectedFolder({ client, folder, db, seenSet, cutoffMs, maxCh
         pollerStatus.totalMatched++;
         dbChanged = true;
       } else {
+        const pendLeft = (db.orders || []).filter((o) => o.status === 'PENDING');
+        console.log(`[NO-MATCH] tx ${transaction.amount} utr=${transaction.utr || '-'} emailAt=${transaction.emailAt} pending=${pendLeft.length} orders=${(db.orders || []).length}`);
         pushEvent(`tx ₹${transaction.amount} (no pending order): ${c.subject}`);
       }
     }
@@ -465,6 +468,7 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 5, forceScan =
   if (dbChanged) writeDb(db);
 
   if (!hasActiveOrRecentOrder(db) && !forceScan) {
+    console.log(`[POLL-SKIP] no active or recent order, not scanning mailbox (orders=${(db.orders || []).length})`);
     pollerStatus.lastPollAt = new Date().toISOString();
     pollerStatus.lastPollDurationMs = 0;
     return { matchedCount: 0, skipped: true };
