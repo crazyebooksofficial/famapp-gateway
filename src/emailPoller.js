@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { ImapFlow } from 'imapflow';
 import { parseFamNotification } from './parser.js';
 import { parseWithAI } from './aiParser.js';
-import { expireOldOrders, matchOrderForTransaction, readDb, writeDb } from './store.js';
+import { adoptPaidOrder, expireOldOrders, matchOrderForTransaction, readDb, writeDb } from './store.js';
 
 const ALLOWED_SENDER_HINTS = [
   'famapp',
@@ -144,10 +144,83 @@ function isLikelyPaymentEmail({ fromText = '', subject = '' }) {
 }
 
 function hasActiveOrRecentOrder(db) {
-  const lateCutoff = Date.now() - 25 * 60 * 1000;
+  const lateCutoff = Date.now() - 60 * 60 * 1000;
   return db.orders.some(
     (o) => o.status === 'PENDING' || (o.status === 'EXPIRED' && Date.parse(o.createdAt || '') >= lateCutoff)
   );
+}
+
+function supabaseWebhookUrl() {
+  return process.env.SUPABASE_WEBHOOK_URL || 'https://ikrrdcyoeyzwedebgzbn.supabase.co/functions/v1/famapp-payment';
+}
+
+async function callEdge(body) {
+  const webhookUrl = supabaseWebhookUrl();
+  const apiKey = process.env.API_KEY || '';
+  if (!webhookUrl || !apiKey) return null;
+  try {
+    const resp = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-gateway-key': apiKey },
+      body: JSON.stringify(body),
+    });
+    const data = await resp.json().catch(() => null);
+    return { status: resp.status, ok: resp.ok, data };
+  } catch (err) {
+    pushEvent(`edge call err: ${err.message}`);
+    return null;
+  }
+}
+
+/**
+ * Ask Supabase which pending session this credit belongs to.
+ *
+ * This is the fix for the biggest failure mode we found: the gateway keeps its
+ * orders in data/db.json, and Render wipes that file on every restart, redeploy
+ * and free-tier spin-down. After a restart the gateway has no pending orders at
+ * all, so a real payment arrives and matches nothing. Supabase keeps the
+ * authoritative session list, so we ask it.
+ */
+export async function findSessionInSupabase(amount) {
+  const res = await callEdge({ action: 'find_session', amount: Number(amount) });
+  const session = res?.data?.session;
+  if (!res?.ok || !session?.gateway_order_id || !session?.purchase_id) return null;
+  return session;
+}
+
+/**
+ * Settle a recovered session through the edge function, then keep a PAID copy
+ * locally so the buyer's own status poll sees PAID too.
+ */
+export async function recoverFromSupabase(db, transaction) {
+  const session = await findSessionInSupabase(transaction.amount);
+  if (!session) return null;
+
+  const res = await callEdge({
+    action: 'gateway_webhook',
+    gateway_order_id: session.gateway_order_id,
+    purchase_id: session.purchase_id,
+    amount: Number(session.amount_charged ?? session.amount_expected ?? transaction.amount),
+    base_amount: Number(session.amount_expected ?? transaction.amount),
+    transaction_id: transaction.utr || transaction.txId || null,
+    recovered: true,
+  });
+
+  pollerStatus.lastWebhookStatus = `RECOVERY ${res?.status ?? 'ERR'} (${session.gateway_order_id} -> ${session.purchase_id})`;
+  if (!res?.ok) {
+    pushEvent(`recovery failed ${session.gateway_order_id} -> ${session.purchase_id}`);
+    return null;
+  }
+
+  const order = adoptPaidOrder(db, {
+    orderId: session.gateway_order_id,
+    purchaseId: session.purchase_id,
+    amount: session.amount_charged ?? transaction.amount,
+    baseAmount: session.amount_expected ?? transaction.amount,
+    transaction,
+  });
+  pushEvent(`RECOVERED ${session.gateway_order_id} -> ${session.purchase_id} (₹${transaction.amount})`);
+  return order;
 }
 
 export async function notifySupabaseWebhook(order) {
@@ -162,7 +235,7 @@ export async function notifySupabaseWebhook(order) {
     action: 'gateway_webhook',
     gateway_order_id: order.orderId,
     purchase_id: purchaseId,
-    amount: order.amount,
+    amount: order.matchedAmount ?? order.amount,
     base_amount: order.baseAmount ?? order.amount,
     transaction_id: order.transactionId || null,
     late_payment: Boolean(order.latePayment),
@@ -362,7 +435,18 @@ async function scanSelectedFolder({ client, folder, db, seenSet, cutoffMs, maxCh
       pushEvent(`MATCHED ${matchedOrder.orderId} <- ₹${transaction.amount}`);
       console.log(`[AUTO-MATCH] ${matchedOrder.orderId} <- ₹${transaction.amount} (${c.subject})`);
     } else {
-      pushEvent(`tx ₹${transaction.amount} (no pending order): ${c.subject}`);
+      // No local match. That is normal after a restart wiped our store, so ask
+      // Supabase before giving up on a real payment.
+      const recovered = await recoverFromSupabase(db, transaction);
+      if (recovered) {
+        matchedCount++;
+        matchedOrders.push(recovered);
+        pollerStatus.lastMatchedAt = new Date().toISOString();
+        pollerStatus.totalMatched++;
+        dbChanged = true;
+      } else {
+        pushEvent(`tx ₹${transaction.amount} (no pending order): ${c.subject}`);
+      }
     }
 
     db.transactions.unshift(transaction);
@@ -414,7 +498,7 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 5, forceScan =
     db,
     seenSet,
     cutoffMs,
-    maxCheck: lastKnownInboxExists === -1 || forceScan ? 8 : 5,
+    maxCheck: lastKnownInboxExists === -1 || forceScan ? 12 : 6,
   });
 
   lastKnownInboxExists = currentExists;
