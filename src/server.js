@@ -5,7 +5,7 @@ import express from 'express';
 import { parseFamNotification } from './parser.js';
 import { parseWithAI } from './aiParser.js';
 import { expireOldOrders, matchOrderForTransaction, readDb, writeDb } from './store.js';
-import { notifySupabaseWebhook, pollGmailOnce, pollerStatus, startEmailPoller } from './emailPoller.js';
+import { notifySupabaseWebhook, pollGmailOnce, pollerStatus, recoverFromSupabase, startEmailPoller } from './emailPoller.js';
 
 const app = express();
 const PORT = Number(process.env.SERVER_PORT) || Number(process.env.PORT) || 3000;
@@ -222,6 +222,12 @@ app.post('/api/webhook/notification', requireApiKey, async (req, res) => {
 
   if (matchedOrder) {
     notifySupabaseWebhook(matchedOrder).catch(() => {});
+  } else {
+    // The Android notification arrived, but we have no pending order for it.
+    // Ask Supabase before dropping a real payment on the floor.
+    recoverFromSupabase(db, transaction)
+      .then((recovered) => { if (recovered) writeDb(db); })
+      .catch(() => {});
   }
 
   return res.json({
