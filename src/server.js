@@ -270,6 +270,60 @@ app.post('/api/poll-now', requireApiKey, async (_req, res) => {
   }
 });
 
+function timingSafeSecretEqual(a, b) {
+  const ba = Buffer.from(String(a || ''));
+  const bb = Buffer.from(String(b || ''));
+  if (!ba.length || ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+// QR-only payment ingestion endpoint protected by x-ingest-secret.
+// Accepts { amount, txn_id, utr, source_profile, received_at } and forwards atomically
+// to Supabase famapp-payment Edge Function (dedupe by txn_id/utr, match pending order,
+// or log into unmatched_credits with no auto-unlock).
+app.post('/api/gmail-payment-ingest', async (req, res) => {
+  const configuredSecret = String(process.env.INGEST_SECRET || process.env.API_KEY || '').trim();
+  if (!configuredSecret) {
+    return res.status(503).json({ ok: false, error: 'INGEST_SECRET is not configured' });
+  }
+  const provided = String(req.headers['x-ingest-secret'] || '').trim();
+  if (!timingSafeSecretEqual(provided, configuredSecret)) {
+    return res.status(401).json({ ok: false, error: 'Invalid or missing x-ingest-secret' });
+  }
+
+  const { amount, txn_id = null, utr = null, source_profile = 'unknown', received_at = null } = req.body || {};
+  const parsedAmount = Number(amount);
+  if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+    return res.status(400).json({ ok: false, error: 'Valid positive amount is required' });
+  }
+
+  const webhookUrl = process.env.SUPABASE_WEBHOOK_URL || 'https://ikrrdcyoeyzwedebgzbn.supabase.co/functions/v1/famapp-payment';
+  const gwKey = String(process.env.API_KEY || '').trim();
+  try {
+    const resp = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-ingest-secret': configuredSecret,
+        ...(gwKey ? { 'x-gateway-key': gwKey } : {}),
+      },
+      body: JSON.stringify({
+        action: 'gmail_ingest',
+        amount: Math.round(parsedAmount * 100) / 100,
+        txn_id: txn_id ? String(txn_id).trim() : null,
+        utr: utr ? String(utr).trim() : null,
+        source_profile: String(source_profile || 'unknown').trim().toLowerCase(),
+        received_at: received_at || new Date().toISOString(),
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const data = await resp.json().catch(() => ({ ok: false, error: 'Invalid response from Supabase ingest' }));
+    return res.status(resp.status).json(data);
+  } catch (err) {
+    return res.status(502).json({ ok: false, error: err?.message || 'Supabase ingest failed' });
+  }
+});
+
 app.get('/api/transactions', requireApiKey, (_req, res) => {
   const db = readDb();
   res.json({ ok: true, transactions: db.transactions.slice(0, 50), unmatchedCredits: (db.unmatchedCredits || []).slice(0, 20) });
