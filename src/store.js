@@ -8,6 +8,7 @@ const DEFAULT_DB = {
   orders: [],
   transactions: [],
   processedEmailIds: [],
+  unmatchedCredits: [],
 };
 
 function ensureDb() {
@@ -28,9 +29,10 @@ export function readDb() {
       orders: Array.isArray(parsed.orders) ? parsed.orders : [],
       transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
       processedEmailIds: Array.isArray(parsed.processedEmailIds) ? parsed.processedEmailIds : [],
+      unmatchedCredits: Array.isArray(parsed.unmatchedCredits) ? parsed.unmatchedCredits : [],
     };
   } catch {
-    return { orders: [], transactions: [], processedEmailIds: [] };
+    return { orders: [], transactions: [], processedEmailIds: [], unmatchedCredits: [] };
   }
 }
 
@@ -38,6 +40,7 @@ export function writeDb(db) {
   ensureDb();
   if (Array.isArray(db.orders) && db.orders.length > 200) db.orders = db.orders.slice(0, 200);
   if (Array.isArray(db.transactions) && db.transactions.length > 200) db.transactions = db.transactions.slice(0, 200);
+  if (Array.isArray(db.unmatchedCredits) && db.unmatchedCredits.length > 40) db.unmatchedCredits = db.unmatchedCredits.slice(0, 40);
   fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2));
 }
 
@@ -57,11 +60,7 @@ export function expireOldOrders(db, expiryMinutes = 5) {
 
 /**
  * Does a credited amount belong to this order?
- *
- * The buyer is quoted baseAmount + unique paise (e.g. Rs 43.20). Buyers very
- * often type the round figure instead (Rs 43.00), and some UPI apps strip the
- * paise. Both are the same payment for the same order, so accept either the
- * quoted amount or the base amount, plus any overpayment up to Rs 1.
+ * Accepts quoted unique-paise amount, rounded base amount, or slight overpayment up to ₹1.00.
  */
 export function amountMatchesOrder(order, amount) {
   const amt = Number(amount);
@@ -85,8 +84,9 @@ function isAfterOrderCreated(order, transaction) {
 /**
  * Matches an incoming credit amount against:
  * 1) Direct FAM_XXXXXXXX orderId hint if present in email/notification
- * 2) Oldest PENDING order with exact amount (created before/near email time)
- * 3) Recently EXPIRED order (last 30 mins) so late payments aren't lost
+ * 2) Exact quoted amount on PENDING order (newest first)
+ * 3) Base/range match on PENDING order (only when unambiguous!)
+ * 4) Recently EXPIRED order (last 60 mins) with exact/unambiguous match
  */
 export function matchOrderForTransaction(db, transaction) {
   const amt = Number(transaction.amount);
@@ -107,60 +107,88 @@ export function matchOrderForTransaction(db, transaction) {
       directOrder.status = 'PAID';
       directOrder.paidAt = transaction.receivedAt;
       directOrder.transactionId = transaction.txId;
-      directOrder.matchedAmount = Number(transaction.amount);
+      directOrder.matchedAmount = amt;
       transaction.matchedOrderId = directOrder.orderId;
       return directOrder;
     }
   }
 
-  // Priority 2: Match oldest PENDING order with exact amount
-  const pendingOrder = [...db.orders]
-    .reverse()
-    .find(
-      (o) =>
-        o.status === 'PENDING' &&
-        amountMatchesOrder(o, amt) &&
-        isAfterOrderCreated(o, transaction)
-    );
-
-  if (pendingOrder) {
-    pendingOrder.status = 'PAID';
-    pendingOrder.paidAt = transaction.receivedAt;
-    pendingOrder.transactionId = transaction.txId;
-    pendingOrder.latePayment = false;
-    pendingOrder.matchedAmount = Number(transaction.amount);
-    transaction.matchedOrderId = pendingOrder.orderId;
-    return pendingOrder;
+  // Priority 2: Exact quoted amount match on PENDING order (newest first)
+  const exactPending = db.orders.find(
+    (o) =>
+      o.status === 'PENDING' &&
+      Math.abs(Number(o.amount) - amt) < 0.01 &&
+      isAfterOrderCreated(o, transaction)
+  );
+  if (exactPending) {
+    exactPending.status = 'PAID';
+    exactPending.paidAt = transaction.receivedAt;
+    exactPending.transactionId = transaction.txId;
+    exactPending.latePayment = false;
+    exactPending.matchedAmount = amt;
+    transaction.matchedOrderId = exactPending.orderId;
+    return exactPending;
   }
 
-  // Priority 3: Late payment recovery within 60 minutes
-  // (was 30 - a buyer stuck on a bank OTP can easily cross half an hour)
+  // Priority 3: Base/range match on PENDING orders (only if unambiguous for a single purchaseId)
+  const pendingCandidates = db.orders.filter(
+    (o) => o.status === 'PENDING' && amountMatchesOrder(o, amt) && isAfterOrderCreated(o, transaction)
+  );
+  const uniquePendingPurchases = new Set(pendingCandidates.map((o) => o.metadata?.purchaseId || o.orderId));
+  if (uniquePendingPurchases.size === 1 && pendingCandidates.length > 0) {
+    const picked = pendingCandidates[0];
+    picked.status = 'PAID';
+    picked.paidAt = transaction.receivedAt;
+    picked.transactionId = transaction.txId;
+    picked.latePayment = false;
+    picked.matchedAmount = amt;
+    transaction.matchedOrderId = picked.orderId;
+    return picked;
+  }
+
+  // Priority 4: Late payment recovery within 60 minutes (exact quoted first, then unambiguous range)
   const lateCutoff = Date.now() - 60 * 60 * 1000;
-  const expiredOrder = db.orders.find(
+  const exactExpired = db.orders.find(
+    (o) =>
+      o.status === 'EXPIRED' &&
+      Math.abs(Number(o.amount) - amt) < 0.01 &&
+      new Date(o.createdAt).getTime() >= lateCutoff &&
+      isAfterOrderCreated(o, transaction)
+  );
+  if (exactExpired) {
+    exactExpired.status = 'PAID';
+    exactExpired.paidAt = transaction.receivedAt;
+    exactExpired.transactionId = transaction.txId;
+    exactExpired.latePayment = true;
+    exactExpired.matchedAmount = amt;
+    transaction.matchedOrderId = exactExpired.orderId;
+    return exactExpired;
+  }
+
+  const expiredCandidates = db.orders.filter(
     (o) =>
       o.status === 'EXPIRED' &&
       amountMatchesOrder(o, amt) &&
       new Date(o.createdAt).getTime() >= lateCutoff &&
       isAfterOrderCreated(o, transaction)
   );
-
-  if (expiredOrder) {
-    expiredOrder.status = 'PAID';
-    expiredOrder.paidAt = transaction.receivedAt;
-    expiredOrder.transactionId = transaction.txId;
-    expiredOrder.latePayment = true;
-    expiredOrder.matchedAmount = Number(transaction.amount);
-    transaction.matchedOrderId = expiredOrder.orderId;
-    return expiredOrder;
+  const uniqueExpiredPurchases = new Set(expiredCandidates.map((o) => o.metadata?.purchaseId || o.orderId));
+  if (uniqueExpiredPurchases.size === 1 && expiredCandidates.length > 0) {
+    const picked = expiredCandidates[0];
+    picked.status = 'PAID';
+    picked.paidAt = transaction.receivedAt;
+    picked.transactionId = transaction.txId;
+    picked.latePayment = true;
+    picked.matchedAmount = amt;
+    transaction.matchedOrderId = picked.orderId;
+    return picked;
   }
 
   return null;
 }
 
 /**
- * Record a PAID order that we learned about from Supabase rather than from our
- * own store. Used when this process lost data/db.json (Render restart, redeploy
- * or free-tier spin-down) and a buyer had already paid.
+ * Record a PAID order learned from Supabase after a Render restart.
  */
 export function adoptPaidOrder(db, { orderId, purchaseId, amount, baseAmount, transaction }) {
   const existing = db.orders.find((o) => o.orderId === orderId);
@@ -170,6 +198,7 @@ export function adoptPaidOrder(db, { orderId, purchaseId, amount, baseAmount, tr
     existing.status = 'PAID';
     existing.paidAt = paidAt;
     existing.transactionId = transactionId;
+    existing.matchedAmount = Number(amount);
     existing.recovered = true;
     return existing;
   }
@@ -189,6 +218,7 @@ export function adoptPaidOrder(db, { orderId, purchaseId, amount, baseAmount, tr
     expiresAt: null,
     paidAt,
     transactionId,
+    matchedAmount: Number(amount),
   };
   db.orders.unshift(order);
   return order;

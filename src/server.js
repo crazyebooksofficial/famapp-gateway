@@ -30,17 +30,17 @@ app.get('/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'famapp-gateway',
-    version: '3.3.0',
+    version: '3.4.0',
     time: new Date().toISOString(),
     emailPoller: pollerStatus,
   });
 });
 
 // 1. Create a payment order / session (5-min expiry)
-// Reuses an active PENDING session for the same deviceId + purchaseId + amount unless forceNew is true
-// so accidental double-clicks/re-opens never prematurely expire the user's live QR session!
+// Accepts optional `takenAmounts` from Supabase sales_log so unique paise never
+// collide right after a Render restart!
 app.post('/api/orders', requireApiKey, (req, res) => {
-  const { amount, note = '', metadata = {}, uniquePaise = true, deviceId = null, forceNew = false } = req.body || {};
+  const { amount, note = '', metadata = {}, uniquePaise = true, deviceId = null, forceNew = false, takenAmounts = [] } = req.body || {};
   const parsedAmount = Number(amount);
 
   if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
@@ -70,7 +70,6 @@ app.post('/api/orders', requireApiKey, (req, res) => {
   if (deviceId) {
     for (const o of db.orders) {
       if (o.status === 'PENDING' && o.deviceId === deviceId) {
-        // Only expire if explicitly forced OR older than 30s (prevents race/double-tap instant expiry)
         const ageMs = Date.now() - Date.parse(o.createdAt || '');
         if (forceNew || ageMs > 30_000) {
           o.status = 'EXPIRED';
@@ -84,6 +83,12 @@ app.post('/api/orders', requireApiKey, (req, res) => {
     const activeAmounts = new Set(
       db.orders.filter((o) => o.status === 'PENDING').map((o) => Number(o.amount).toFixed(2))
     );
+    if (Array.isArray(takenAmounts)) {
+      for (const a of takenAmounts) {
+        const n = Number(a);
+        if (Number.isFinite(n) && n > 0) activeAmounts.add(n.toFixed(2));
+      }
+    }
     for (let p = 0; p <= 99; p++) {
       const candidate = Math.round((baseAmount + p / 100) * 100) / 100;
       if (!activeAmounts.has(candidate.toFixed(2))) {
@@ -218,15 +223,23 @@ app.post('/api/webhook/notification', requireApiKey, async (req, res) => {
 
   const matchedOrder = matchOrderForTransaction(db, transaction);
   db.transactions.unshift(transaction);
+  if (!matchedOrder) {
+    if (!Array.isArray(db.unmatchedCredits)) db.unmatchedCredits = [];
+    db.unmatchedCredits.unshift(transaction);
+    db.unmatchedCredits = db.unmatchedCredits.slice(0, 40);
+  }
   writeDb(db);
 
   if (matchedOrder) {
     notifySupabaseWebhook(matchedOrder).catch(() => {});
   } else {
-    // The Android notification arrived, but we have no pending order for it.
-    // Ask Supabase before dropping a real payment on the floor.
     recoverFromSupabase(db, transaction)
-      .then((recovered) => { if (recovered) writeDb(db); })
+      .then((recovered) => {
+        if (recovered) {
+          db.unmatchedCredits = (db.unmatchedCredits || []).filter((u) => u.txId !== txId);
+          writeDb(db);
+        }
+      })
       .catch(() => {});
   }
 
@@ -239,10 +252,16 @@ app.post('/api/webhook/notification', requireApiKey, async (req, res) => {
   });
 });
 
+let lastForcedPollMs = 0;
 app.post('/api/poll-now', requireApiKey, async (_req, res) => {
   const user = process.env.GMAIL_USER;
   const pass = process.env.GMAIL_APP_PASSWORD;
   if (!user || !pass) return res.status(400).json({ ok: false, error: 'Gmail credentials not configured' });
+  const now = Date.now();
+  if (now - lastForcedPollMs < 8000) {
+    return res.json({ ok: true, debounced: true, emailPoller: pollerStatus });
+  }
+  lastForcedPollMs = now;
   try {
     const out = await pollGmailOnce({ user, pass, expiryMinutes: ORDER_EXPIRY_MINUTES, forceScan: true });
     return res.json({ ok: true, ...out, emailPoller: pollerStatus });
@@ -253,10 +272,10 @@ app.post('/api/poll-now', requireApiKey, async (_req, res) => {
 
 app.get('/api/transactions', requireApiKey, (_req, res) => {
   const db = readDb();
-  res.json({ ok: true, transactions: db.transactions.slice(0, 50) });
+  res.json({ ok: true, transactions: db.transactions.slice(0, 50), unmatchedCredits: (db.unmatchedCredits || []).slice(0, 20) });
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`FamApp Gateway v3.3.0 running on http://0.0.0.0:${PORT}`);
+  console.log(`FamApp Gateway v3.4.0 running on http://0.0.0.0:${PORT}`);
   startEmailPoller({ expiryMinutes: ORDER_EXPIRY_MINUTES });
 });

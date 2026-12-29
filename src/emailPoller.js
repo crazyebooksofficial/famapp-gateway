@@ -34,10 +34,12 @@ const PAYMENT_SUBJECT_HINTS = [
   'inr',
 ];
 
+const UNMATCHED_RETRY_TTL_MS = 30 * 60 * 1000;
+
 export const pollerStatus = {
   enabled: false,
-  version: '3.3.0',
-  intervalSec: 20,
+  version: '3.4.0',
+  intervalSec: 15,
   connected: false,
   throttled: false,
   lastThrottleAt: null,
@@ -45,17 +47,19 @@ export const pollerStatus = {
   lastPollAt: null,
   lastPollDurationMs: 0,
   lastPollError: null,
+  lastEdgeError: null,
   lastScannedCount: 0,
   mailboxExists: 0,
   lastMatchedAt: null,
   totalMatched: 0,
+  unmatchedQueueCount: 0,
   lastWebhookStatus: null,
   recentEvents: [],
 };
 
 function pushEvent(msg) {
-  pollerStatus.recentEvents.unshift({ t: new Date().toISOString(), msg: String(msg).slice(0, 140) });
-  if (pollerStatus.recentEvents.length > 12) pollerStatus.recentEvents.length = 12;
+  pollerStatus.recentEvents.unshift({ t: new Date().toISOString(), msg: String(msg).slice(0, 160) });
+  if (pollerStatus.recentEvents.length > 16) pollerStatus.recentEvents.length = 16;
 }
 
 function decodeQuotedPrintable(input) {
@@ -143,13 +147,6 @@ function isLikelyPaymentEmail({ fromText = '', subject = '' }) {
     PAYMENT_SUBJECT_HINTS.some((h) => subjLower.includes(h));
 }
 
-function hasActiveOrRecentOrder(db) {
-  const lateCutoff = Date.now() - 60 * 60 * 1000;
-  return db.orders.some(
-    (o) => o.status === 'PENDING' || (o.status === 'EXPIRED' && Date.parse(o.createdAt || '') >= lateCutoff)
-  );
-}
-
 function supabaseWebhookUrl() {
   return process.env.SUPABASE_WEBHOOK_URL || 'https://ikrrdcyoeyzwedebgzbn.supabase.co/functions/v1/famapp-payment';
 }
@@ -157,78 +154,91 @@ function supabaseWebhookUrl() {
 async function callEdge(body) {
   const webhookUrl = supabaseWebhookUrl();
   const apiKey = process.env.API_KEY || '';
-  if (!webhookUrl || !apiKey) return null;
+  if (!webhookUrl || !apiKey) {
+    pollerStatus.lastEdgeError = 'Missing SUPABASE_WEBHOOK_URL or API_KEY';
+    return null;
+  }
   try {
     const resp = await fetch(webhookUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-gateway-key': apiKey },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
     });
     const data = await resp.json().catch(() => null);
+    if (!resp.ok) {
+      const errMsg = `Edge ${body?.action || '?'} HTTP ${resp.status}: ${data?.error || 'error'}`;
+      pollerStatus.lastEdgeError = errMsg;
+      pushEvent(errMsg);
+    } else {
+      pollerStatus.lastEdgeError = null;
+    }
     return { status: resp.status, ok: resp.ok, data };
   } catch (err) {
-    pushEvent(`edge call err: ${err.message}`);
+    const errMsg = `Edge ${body?.action || '?'} err: ${err.message}`;
+    pollerStatus.lastEdgeError = errMsg;
+    pushEvent(errMsg);
     return null;
   }
 }
 
 /**
- * Ask Supabase which pending session this credit belongs to.
- *
- * This is the fix for the biggest failure mode we found: the gateway keeps its
- * orders in data/db.json, and Render wipes that file on every restart, redeploy
- * and free-tier spin-down. After a restart the gateway has no pending orders at
- * all, so a real payment arrives and matches nothing. Supabase keeps the
- * authoritative session list, so we ask it.
+ * Ask Supabase which pending/expired session this credit belongs to.
+ * Supports order_hint (FAM_XXXXXXXX from UPI note), exact amount_charged,
+ * exact amount_expected (rounded off paise), and unambiguous +₹1.00 window.
  */
-export async function findSessionInSupabase(amount) {
-  const res = await callEdge({ action: 'find_session', amount: Number(amount), window_minutes: 1440 });
+export async function findSessionInSupabase(amount, orderHint = null) {
+  const payload = { action: 'find_session', amount: Number(amount), window_minutes: 1440 };
+  if (orderHint) payload.order_hint = String(orderHint).toUpperCase();
+  const res = await callEdge(payload);
   const session = res?.data?.session;
   if (!res?.ok || !session?.gateway_order_id || !session?.purchase_id) return null;
   return session;
 }
 
 /**
- * Settle a recovered session through the edge function, then keep a PAID copy
- * locally so the buyer's own status poll sees PAID too.
+ * Settle a recovered session through the edge function using the ACTUAL credited
+ * transaction amount, then keep a PAID copy locally so the buyer's poll sees PAID too.
  */
 export async function recoverFromSupabase(db, transaction) {
-  const session = await findSessionInSupabase(transaction.amount);
+  const session = await findSessionInSupabase(transaction.amount, transaction.orderHint || null);
   if (!session) return null;
 
+  const actualAmount = Number(transaction.amount);
   const res = await callEdge({
     action: 'gateway_webhook',
     gateway_order_id: session.gateway_order_id,
     purchase_id: session.purchase_id,
-    amount: Number(session.amount_charged ?? session.amount_expected ?? transaction.amount),
-    base_amount: Number(session.amount_expected ?? transaction.amount),
+    amount: actualAmount,
+    base_amount: Number(session.amount_expected ?? actualAmount),
     transaction_id: transaction.utr || transaction.txId || null,
     recovered: true,
   });
 
   pollerStatus.lastWebhookStatus = `RECOVERY ${res?.status ?? 'ERR'} (${session.gateway_order_id} -> ${session.purchase_id})`;
-  if (!res?.ok) {
-    pushEvent(`recovery failed ${session.gateway_order_id} -> ${session.purchase_id}`);
+  if (!res?.ok || res?.data?.approved === false) {
+    const reason = res?.data?.reason || res?.data?.error || `HTTP ${res?.status ?? 'ERR'}`;
+    pushEvent(`recovery ${session.gateway_order_id} -> ${reason}`);
     return null;
   }
 
   const order = adoptPaidOrder(db, {
     orderId: session.gateway_order_id,
     purchaseId: session.purchase_id,
-    amount: session.amount_charged ?? transaction.amount,
-    baseAmount: session.amount_expected ?? transaction.amount,
+    amount: actualAmount,
+    baseAmount: session.amount_expected ?? actualAmount,
     transaction,
   });
-  pushEvent(`RECOVERED ${session.gateway_order_id} -> ${session.purchase_id} (₹${transaction.amount})`);
+  pushEvent(`RECOVERED ${session.gateway_order_id} -> ${session.purchase_id} (₹${actualAmount})`);
   return order;
 }
 
 export async function notifySupabaseWebhook(order) {
-  const webhookUrl = process.env.SUPABASE_WEBHOOK_URL || 'https://ikrrdcyoeyzwedebgzbn.supabase.co/functions/v1/famapp-payment';
+  const webhookUrl = supabaseWebhookUrl();
   const apiKey = process.env.API_KEY || '';
   const purchaseId = order?.metadata?.purchaseId || '';
   if (!webhookUrl || !apiKey || !purchaseId || !/^CEB-[0-9]{8}-[A-F0-9]{16}$/.test(purchaseId)) {
-    return;
+    return false;
   }
 
   const payload = JSON.stringify({
@@ -252,31 +262,80 @@ export async function notifySupabaseWebhook(order) {
           'x-gateway-key': apiKey,
         },
         body: payload,
+        signal: AbortSignal.timeout(15000),
       });
       const text = await resp.text().catch(() => '');
       pollerStatus.lastWebhookStatus = `${resp.status} (${order.orderId} -> ${purchaseId})`;
       if (resp.ok) {
+        pollerStatus.lastEdgeError = null;
         pushEvent(`webhook OK ${order.orderId} -> ${purchaseId}`);
-        return;
+        return true;
       }
+      pollerStatus.lastEdgeError = `webhook HTTP ${resp.status}: ${text.slice(0, 120)}`;
       console.warn(`[WEBHOOK] Attempt ${i + 1} HTTP ${resp.status}: ${text.slice(0, 160)}`);
     } catch (err) {
       pollerStatus.lastWebhookStatus = `ERR ${err.message}`;
+      pollerStatus.lastEdgeError = `webhook ERR: ${err.message}`;
       console.warn(`[WEBHOOK] Attempt ${i + 1} error: ${err.message}`);
     }
   }
   pushEvent(`webhook FAILED ${order.orderId} -> ${purchaseId}`);
+  return false;
+}
+
+/**
+ * Retry any recent unmatched credit transactions against local orders + Supabase.
+ * Prevents the classic race where the Gmail credit arrives slightly before
+ * ceb_record_session finishes or during a brief Supabase/Edge hiccup.
+ */
+async function retryUnmatchedCredits(db) {
+  if (!Array.isArray(db.unmatchedCredits)) db.unmatchedCredits = [];
+  const cutoff = Date.now() - UNMATCHED_RETRY_TTL_MS;
+  const kept = [];
+  const matchedOrders = [];
+  let changed = false;
+
+  for (const tx of db.unmatchedCredits) {
+    const tMs = Date.parse(tx.receivedAt || tx.emailAt || '');
+    if (!Number.isFinite(tMs) || tMs < cutoff) {
+      changed = true;
+      continue;
+    }
+    const localMatch = matchOrderForTransaction(db, tx);
+    if (localMatch) {
+      changed = true;
+      matchedOrders.push(localMatch);
+      pollerStatus.lastMatchedAt = new Date().toISOString();
+      pollerStatus.totalMatched++;
+      pushEvent(`RETRY-MATCHED ${localMatch.orderId} <- ₹${tx.amount}`);
+      continue;
+    }
+    const recovered = await recoverFromSupabase(db, tx);
+    if (recovered) {
+      changed = true;
+      pollerStatus.lastMatchedAt = new Date().toISOString();
+      pollerStatus.totalMatched++;
+      continue;
+    }
+    kept.push(tx);
+  }
+
+  db.unmatchedCredits = kept.slice(0, 40);
+  pollerStatus.unmatchedQueueCount = db.unmatchedCredits.length;
+  return { changed, matchedOrders };
 }
 
 let sharedClient = null;
 let inboxLock = null;
 let lastKnownInboxExists = -1;
+let lastKnownUidNext = -1;
 let lastFullScanAtMs = 0;
 let backoffUntilMs = 0;
 
 async function destroySharedClient() {
   pollerStatus.connected = false;
   lastKnownInboxExists = -1;
+  lastKnownUidNext = -1;
   if (inboxLock) {
     try { inboxLock.release(); } catch { /* ignore */ }
     inboxLock = null;
@@ -294,10 +353,6 @@ async function getInboxClientAndLock(user, pass) {
   }
   await destroySharedClient();
 
-  // IMPORTANT: Gmail frequently includes informational [THROTTLED] tags on responses.
-  // Do NOT abort or close/reconnect when we see [THROTTLED] — doing so creates an
-  // infinite reconnect storm that freezes polling forever! Just record telemetry and let
-  // the command finish patiently.
   const watchLog = (o) => {
     const msg = String(o?.msg || '');
     if (msg.includes('[THROTTLED]') || msg.includes('OVERQUOTA')) {
@@ -335,7 +390,8 @@ async function getInboxClientAndLock(user, pass) {
   inboxLock = lock;
   pollerStatus.connected = true;
   lastKnownInboxExists = -1;
-  pushEvent('IMAP connected (persistent EXAMINE INBOX)');
+  lastKnownUidNext = -1;
+  pushEvent('IMAP connected (persistent EXAMINE INBOX v3.4.0)');
   return client;
 }
 
@@ -344,6 +400,8 @@ async function scanSelectedFolder({ client, folder, db, seenSet, cutoffMs, maxCh
   let scannedCount = 0;
   let dbChanged = false;
   const matchedOrders = [];
+
+  if (!Array.isArray(db.unmatchedCredits)) db.unmatchedCredits = [];
 
   const exists = Number(client.mailbox?.exists || 0);
   if (folder === 'INBOX') pollerStatus.mailboxExists = exists;
@@ -389,21 +447,22 @@ async function scanSelectedFolder({ client, folder, db, seenSet, cutoffMs, maxCh
     }
     dbChanged = true;
 
+    // ALWAYS fetch full email body for payment candidates so FAM_XXXXXXXX order hint,
+    // real bank UTR, and sender details inside the body are never thrown away!
     let cleanBody = '';
-    let parsed = parseFamNotification({ title: c.subject, text: '' });
-
-    if (!parsed) {
-      try {
-        const fetched = await client.fetchOne(c.uid, { source: true }, { uid: true });
-        if (fetched?.source) {
-          cleanBody = extractEmailBody(fetched.source.toString('utf8')).slice(0, 4000);
-          parsed = parseFamNotification({ title: c.subject, text: cleanBody });
-        }
-      } catch (err) {
-        pushEvent(`source fetch err uid=${c.uid}: ${err.message}`);
+    try {
+      const fetched = await client.fetchOne(c.uid, { source: true }, { uid: true });
+      if (fetched?.source) {
+        cleanBody = extractEmailBody(fetched.source.toString('utf8')).slice(0, 4000);
       }
+    } catch (err) {
+      pushEvent(`source fetch err uid=${c.uid}: ${err.message}`);
     }
 
+    let parsed = parseFamNotification({ title: c.subject, text: cleanBody });
+    if (!parsed && cleanBody) {
+      parsed = parseFamNotification({ title: c.subject, text: '' });
+    }
     if (!parsed) {
       parsed = await parseWithAI({ title: c.subject, text: cleanBody });
     }
@@ -426,7 +485,7 @@ async function scanSelectedFolder({ client, folder, db, seenSet, cutoffMs, maxCh
       matchedOrderId: null,
     };
 
-    console.log(`[PAYMENT] tx ${transaction.amount} utr=${transaction.utr || '-'} emailAt=${transaction.emailAt} subj="${String(c.subject).slice(0, 70)}" pendingLocal=${(db.orders || []).filter((o) => o.status === 'PENDING').length}`);
+    console.log(`[PAYMENT] tx ${transaction.amount} hint=${transaction.orderHint || '-'} utr=${transaction.utr || '-'} emailAt=${transaction.emailAt} subj="${String(c.subject).slice(0, 70)}"`);
     const matchedOrder = matchOrderForTransaction(db, transaction);
     if (matchedOrder) {
       matchedCount++;
@@ -436,19 +495,21 @@ async function scanSelectedFolder({ client, folder, db, seenSet, cutoffMs, maxCh
       pushEvent(`MATCHED ${matchedOrder.orderId} <- ₹${transaction.amount}`);
       console.log(`[AUTO-MATCH] ${matchedOrder.orderId} <- ₹${transaction.amount} (${c.subject})`);
     } else {
-      // No local match. That is normal after a restart wiped our store, so ask
-      // Supabase before giving up on a real payment.
       const recovered = await recoverFromSupabase(db, transaction);
       if (recovered) {
         matchedCount++;
-        matchedOrders.push(recovered);
         pollerStatus.lastMatchedAt = new Date().toISOString();
         pollerStatus.totalMatched++;
         dbChanged = true;
       } else {
-        const pendLeft = (db.orders || []).filter((o) => o.status === 'PENDING');
-        console.log(`[NO-MATCH] tx ${transaction.amount} utr=${transaction.utr || '-'} emailAt=${transaction.emailAt} pending=${pendLeft.length} orders=${(db.orders || []).length}`);
-        pushEvent(`tx ₹${transaction.amount} (no pending order): ${c.subject}`);
+        // Queue recent unmatched credits for automatic retry (never drop on race/outage!)
+        if (c.msgDate >= Date.now() - UNMATCHED_RETRY_TTL_MS) {
+          db.unmatchedCredits.unshift(transaction);
+          db.unmatchedCredits = db.unmatchedCredits.slice(0, 40);
+          dbChanged = true;
+        }
+        pushEvent(`tx ₹${transaction.amount} queued (no match yet): ${c.subject}`);
+        console.log(`[NO-MATCH] tx ${transaction.amount} hint=${transaction.orderHint || '-'} emailAt=${transaction.emailAt} queued=${db.unmatchedCredits.length}`);
       }
     }
 
@@ -456,6 +517,7 @@ async function scanSelectedFolder({ client, folder, db, seenSet, cutoffMs, maxCh
     if (db.transactions.length > 200) db.transactions = db.transactions.slice(0, 200);
   }
 
+  pollerStatus.unmatchedQueueCount = db.unmatchedCredits.length;
   return { matchedCount, scannedCount, dbChanged, matchedOrders };
 }
 
@@ -463,26 +525,30 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 5, forceScan =
   const t0 = Date.now();
   const db = readDb();
   if (!Array.isArray(db.processedEmailIds)) db.processedEmailIds = [];
+  if (!Array.isArray(db.unmatchedCredits)) db.unmatchedCredits = [];
   const seenSet = new Set(db.processedEmailIds);
   let dbChanged = expireOldOrders(db, expiryMinutes);
-  if (dbChanged) writeDb(db);
 
-  // Always scan the mailbox. A restart wipes our local order book, so holding
-  // nothing pending is exactly the state in which a real payment would be lost.
-  if (!hasActiveOrRecentOrder(db)) {
-    console.log(`[POLL-SCAN] no local orders, scanning anyway (orders=${(db.orders || []).length})`);
+  // First retry any recent unmatched credits (zero IMAP cost!)
+  const retryRes = await retryUnmatchedCredits(db);
+  if (retryRes.changed) dbChanged = true;
+  if (dbChanged) writeDb(db);
+  for (const mo of retryRes.matchedOrders) {
+    await notifySupabaseWebhook(mo);
   }
 
   const client = await getInboxClientAndLock(user, pass);
   await client.noop();
   const currentExists = Number(client.mailbox?.exists || 0);
+  const currentUidNext = Number(client.mailbox?.uidNext || 0);
   pollerStatus.mailboxExists = currentExists;
 
   const needEnvelopeScan =
     forceScan ||
     lastKnownInboxExists === -1 ||
     currentExists !== lastKnownInboxExists ||
-    Date.now() - lastFullScanAtMs > 180 * 1000;
+    (currentUidNext > 0 && currentUidNext !== lastKnownUidNext) ||
+    Date.now() - lastFullScanAtMs > 120 * 1000;
 
   if (!needEnvelopeScan) {
     pollerStatus.lastPollAt = new Date().toISOString();
@@ -491,7 +557,12 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 5, forceScan =
     if (pollerStatus.lastThrottleAt && Date.now() - Date.parse(pollerStatus.lastThrottleAt) > 120_000) {
       pollerStatus.throttled = false;
     }
-    return { matchedCount: 0, noopOnly: true, mailboxExists: currentExists };
+    return {
+      matchedCount: retryRes.matchedOrders.length,
+      noopOnly: true,
+      mailboxExists: currentExists,
+      unmatchedQueueCount: pollerStatus.unmatchedQueueCount,
+    };
   }
 
   const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
@@ -501,15 +572,25 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 5, forceScan =
     db,
     seenSet,
     cutoffMs,
-    maxCheck: lastKnownInboxExists === -1 || forceScan ? 12 : 6,
+    maxCheck: lastKnownInboxExists === -1 || forceScan ? 20 : 10,
   });
 
   lastKnownInboxExists = currentExists;
+  if (currentUidNext > 0) lastKnownUidNext = currentUidNext;
   lastFullScanAtMs = Date.now();
   if (r.dbChanged) writeDb(db);
 
   for (const mo of r.matchedOrders) {
-    await notifySupabaseWebhook(mo);
+    const ok = await notifySupabaseWebhook(mo);
+    if (!ok) {
+      // If webhook failed even after retries, queue transaction so next poll retries settlement
+      const tx = db.transactions.find((t) => t.matchedOrderId === mo.orderId);
+      if (tx && !db.unmatchedCredits.some((u) => u.txId === tx.txId)) {
+        db.unmatchedCredits.unshift({ ...tx, matchedOrderId: null });
+        db.unmatchedCredits = db.unmatchedCredits.slice(0, 40);
+        writeDb(db);
+      }
+    }
   }
 
   pollerStatus.lastScannedCount = r.scannedCount;
@@ -519,13 +600,18 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 5, forceScan =
   if (pollerStatus.lastThrottleAt && Date.now() - Date.parse(pollerStatus.lastThrottleAt) > 120_000) {
     pollerStatus.throttled = false;
   }
-  return { matchedCount: r.matchedCount, scannedCount: r.scannedCount, mailboxExists: currentExists };
+  return {
+    matchedCount: r.matchedCount + retryRes.matchedOrders.length,
+    scannedCount: r.scannedCount,
+    mailboxExists: currentExists,
+    unmatchedQueueCount: pollerStatus.unmatchedQueueCount,
+  };
 }
 
 export function startEmailPoller({ expiryMinutes = 5 } = {}) {
   const user = process.env.GMAIL_USER;
   const pass = process.env.GMAIL_APP_PASSWORD;
-  const envSec = Number(process.env.EMAIL_POLL_SECONDS) || 20;
+  const envSec = Number(process.env.EMAIL_POLL_SECONDS) || 15;
   const intervalSec = Math.max(15, envSec);
 
   pollerStatus.intervalSec = intervalSec;
@@ -536,7 +622,7 @@ export function startEmailPoller({ expiryMinutes = 5 } = {}) {
   }
 
   pollerStatus.enabled = true;
-  console.log(`Email poller v3.3.0 enabled for ${user} (no-deadlock persistent IMAP, interval=${intervalSec}s)`);
+  console.log(`Email poller v3.4.0 enabled for ${user} (body+hint+retry queue, interval=${intervalSec}s)`);
 
   let running = false;
   const run = async () => {
@@ -553,7 +639,6 @@ export function startEmailPoller({ expiryMinutes = 5 } = {}) {
       pushEvent(`poll err: ${err.message}`);
       console.error('Email poller error:', err.message);
       await destroySharedClient();
-      // Only short 30s pause on actual socket error/disconnect (never on Gmail warning tags)
       backoffUntilMs = Date.now() + 30 * 1000;
       pollerStatus.backoffUntil = new Date(backoffUntilMs).toISOString();
     } finally {
