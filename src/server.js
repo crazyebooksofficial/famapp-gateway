@@ -15,7 +15,23 @@ const MERCHANT_NAME = process.env.MERCHANT_NAME || 'FamStore';
 const ORDER_EXPIRY_MINUTES = Number(process.env.ORDER_EXPIRY_MINUTES) || 5;
 
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '256kb' }));
+app.use(express.text({ type: 'text/plain', limit: '256kb' }));
+app.use((req, _res, next) => {
+  if (typeof req.body === 'string' && req.body.trim()) {
+    try { req.body = JSON.parse(req.body); } catch (_e) { /* handled below */ }
+  }
+  next();
+});
+app.use((err, _req, res, next) => {
+  if (err && (err instanceof SyntaxError || err.type === 'entity.parse.failed')) {
+    return res.status(400).json({ ok: false, error: 'Invalid JSON body' });
+  }
+  if (err) {
+    return res.status(err.status || 500).json({ ok: false, error: err.message || 'Server error' });
+  }
+  return next();
+});
 
 function requireApiKey(req, res, next) {
   if (!API_KEY) return next();
@@ -30,7 +46,7 @@ app.get('/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'famapp-gateway',
-    version: '3.4.0',
+    version: '3.4.1',
     time: new Date().toISOString(),
     emailPoller: pollerStatus,
   });
@@ -291,7 +307,10 @@ app.post('/api/gmail-payment-ingest', async (req, res) => {
     return res.status(401).json({ ok: false, error: 'Invalid or missing x-ingest-secret' });
   }
 
-  const { amount, txn_id = null, utr = null, source_profile = 'unknown', received_at = null } = req.body || {};
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    return res.status(400).json({ ok: false, error: 'JSON object body required' });
+  }
+  const { amount, txn_id = null, utr = null, order_ref = null, source_profile = 'unknown', received_at = null } = req.body;
   const parsedAmount = Number(amount);
   if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
     return res.status(400).json({ ok: false, error: 'Valid positive amount is required' });
@@ -312,6 +331,7 @@ app.post('/api/gmail-payment-ingest', async (req, res) => {
         amount: Math.round(parsedAmount * 100) / 100,
         txn_id: txn_id ? String(txn_id).trim() : null,
         utr: utr ? String(utr).trim() : null,
+        order_ref: order_ref ? String(order_ref).trim().toUpperCase() : null,
         source_profile: String(source_profile || 'unknown').trim().toLowerCase(),
         received_at: received_at || new Date().toISOString(),
       }),
@@ -329,7 +349,15 @@ app.get('/api/transactions', requireApiKey, (_req, res) => {
   res.json({ ok: true, transactions: db.transactions.slice(0, 50), unmatchedCredits: (db.unmatchedCredits || []).slice(0, 20) });
 });
 
+app.use((_req, res) => {
+  res.status(404).json({ ok: false, error: 'Not found' });
+});
+
+app.use((err, _req, res, _next) => {
+  res.status(err?.status || 500).json({ ok: false, error: err?.message || 'Internal server error' });
+});
+
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`FamApp Gateway v3.4.0 running on http://0.0.0.0:${PORT}`);
+  console.log(`FamApp Gateway v3.4.1 running on http://0.0.0.0:${PORT}`);
   startEmailPoller({ expiryMinutes: ORDER_EXPIRY_MINUTES });
 });
