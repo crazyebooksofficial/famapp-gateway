@@ -60,16 +60,17 @@ export function expireOldOrders(db, expiryMinutes = 5) {
 
 /**
  * Does a credited amount belong to this order?
- * Accepts quoted unique-paise amount, rounded base amount, or slight overpayment up to ₹1.00.
+ * Exact only. The QR asks for one specific amount (base plus its unique paise), and no
+ * other amount may unlock this order: a payment of the round base amount, or a near miss,
+ * belongs to the review queue, not to a guess. The old one-rupee window is what let a
+ * Rs 7.20 payment unlock a Rs 7.21 order on 29 Dec.
  */
 export function amountMatchesOrder(order, amount) {
   const amt = Number(amount);
   if (!Number.isFinite(amt) || amt <= 0) return false;
   const charged = Number(order.amount);
-  const base = Number(order.baseAmount ?? order.amount);
-  const withinOneRupee = amt + 0.01 >= base && amt <= Math.max(charged, base) + 1.0;
-  if (!withinOneRupee) return false;
-  return Math.abs(amt - charged) < 0.01 || Math.abs(amt - base) < 0.01 || (amt > base && amt <= base + 1.0);
+  if (!Number.isFinite(charged) || charged <= 0) return false;
+  return Math.abs(amt - charged) < 0.01;
 }
 
 function isAfterOrderCreated(order, transaction) {
@@ -130,21 +131,9 @@ export function matchOrderForTransaction(db, transaction) {
     return exactPending;
   }
 
-  // Priority 3: Base/range match on PENDING orders (only if unambiguous for a single purchaseId)
-  const pendingCandidates = db.orders.filter(
-    (o) => o.status === 'PENDING' && amountMatchesOrder(o, amt) && isAfterOrderCreated(o, transaction)
-  );
-  const uniquePendingPurchases = new Set(pendingCandidates.map((o) => o.metadata?.purchaseId || o.orderId));
-  if (uniquePendingPurchases.size === 1 && pendingCandidates.length > 0) {
-    const picked = pendingCandidates[0];
-    picked.status = 'PAID';
-    picked.paidAt = transaction.receivedAt;
-    picked.transactionId = transaction.txId;
-    picked.latePayment = false;
-    picked.matchedAmount = amt;
-    transaction.matchedOrderId = picked.orderId;
-    return picked;
-  }
+  // Priority 3: removed on purpose. A payment that does not equal an order's exact quoted
+  // amount is never auto-approved onto that order; it falls through to the unmatched queue
+  // and is resolved by hand from the admin Match & Verify screen.
 
   // Priority 4: Late payment recovery within 60 minutes (exact quoted first, then unambiguous range)
   const lateCutoff = Date.now() - 60 * 60 * 1000;
@@ -163,25 +152,6 @@ export function matchOrderForTransaction(db, transaction) {
     exactExpired.matchedAmount = amt;
     transaction.matchedOrderId = exactExpired.orderId;
     return exactExpired;
-  }
-
-  const expiredCandidates = db.orders.filter(
-    (o) =>
-      o.status === 'EXPIRED' &&
-      amountMatchesOrder(o, amt) &&
-      new Date(o.createdAt).getTime() >= lateCutoff &&
-      isAfterOrderCreated(o, transaction)
-  );
-  const uniqueExpiredPurchases = new Set(expiredCandidates.map((o) => o.metadata?.purchaseId || o.orderId));
-  if (uniqueExpiredPurchases.size === 1 && expiredCandidates.length > 0) {
-    const picked = expiredCandidates[0];
-    picked.status = 'PAID';
-    picked.paidAt = transaction.receivedAt;
-    picked.transactionId = transaction.txId;
-    picked.latePayment = true;
-    picked.matchedAmount = amt;
-    transaction.matchedOrderId = picked.orderId;
-    return picked;
   }
 
   return null;

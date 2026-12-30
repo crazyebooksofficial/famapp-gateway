@@ -46,7 +46,7 @@ app.get('/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'famapp-gateway',
-    version: '3.4.1',
+    version: '3.4.2',
     time: new Date().toISOString(),
     emailPoller: pollerStatus,
   });
@@ -358,6 +358,6 @@ app.use((err, _req, res, _next) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`FamApp Gateway v3.4.1 running on http://0.0.0.0:${PORT}`);
+  console.log(`FamApp Gateway v3.4.2 running on http://0.0.0.0:${PORT}`);
   startEmailPoller({ expiryMinutes: ORDER_EXPIRY_MINUTES });
 });
