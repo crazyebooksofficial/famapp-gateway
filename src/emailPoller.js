@@ -16,7 +16,6 @@ const ALLOWED_SENDER_HINTS = [
   'phonepe',
   'gpay',
   'google pay',
-  'navi',
 ];
 
 const PAYMENT_SUBJECT_HINTS = [
