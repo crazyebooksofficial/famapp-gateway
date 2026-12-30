@@ -65,12 +65,20 @@ export function expireOldOrders(db, expiryMinutes = 5) {
  * belongs to the review queue, not to a guess. The old one-rupee window is what let a
  * Rs 7.20 payment unlock a Rs 7.21 order on 29 Dec.
  */
+export function samePaise(a, b) {
+  const x = Math.round(Number(a) * 100);
+  const y = Math.round(Number(b) * 100);
+  return Number.isFinite(x) && Number.isFinite(y) && x === y;
+}
+
 export function amountMatchesOrder(order, amount) {
   const amt = Number(amount);
   if (!Number.isFinite(amt) || amt <= 0) return false;
   const charged = Number(order.amount);
   if (!Number.isFinite(charged) || charged <= 0) return false;
-  return Math.abs(amt - charged) < 0.01;
+  /* Compare whole paise, never a float difference: 7.21 - 7.20 comes out as
+     0.009999999999999787, which slips under a "< 0.01" test and reopens the bug. */
+  return samePaise(amt, charged);
 }
 
 function isAfterOrderCreated(order, transaction) {
@@ -118,7 +126,7 @@ export function matchOrderForTransaction(db, transaction) {
   const exactPending = db.orders.find(
     (o) =>
       o.status === 'PENDING' &&
-      Math.abs(Number(o.amount) - amt) < 0.01 &&
+      samePaise(o.amount, amt) &&
       isAfterOrderCreated(o, transaction)
   );
   if (exactPending) {
@@ -140,7 +148,7 @@ export function matchOrderForTransaction(db, transaction) {
   const exactExpired = db.orders.find(
     (o) =>
       o.status === 'EXPIRED' &&
-      Math.abs(Number(o.amount) - amt) < 0.01 &&
+      samePaise(o.amount, amt) &&
       new Date(o.createdAt).getTime() >= lateCutoff &&
       isAfterOrderCreated(o, transaction)
   );
