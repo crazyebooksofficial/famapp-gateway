@@ -14,7 +14,87 @@ const UPI_ID = process.env.UPI_ID || 'yourname@fam';
 const MERCHANT_NAME = process.env.MERCHANT_NAME || 'FamStore';
 const ORDER_EXPIRY_MINUTES = Number(process.env.ORDER_EXPIRY_MINUTES) || 5;
 
-app.use(cors());
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://crazyebooksofficial.github.io',
+  'http://localhost:8765',
+  'http://127.0.0.1:8765',
+  'http://localhost:3000',
+];
+const ALLOWED_ORIGINS = new Set([
+  ...DEFAULT_ALLOWED_ORIGINS,
+  ...String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean),
+]);
+app.use(cors({
+  origin(origin, cb) {
+    // Allow non-browser server-to-server calls (Apps Script, Supabase Edge, curl)
+    if (!origin) return cb(null, true);
+    if (ALLOWED_ORIGINS.has(origin)) return cb(null, true);
+    return cb(Object.assign(new Error('Origin not allowed by CORS'), { status: 403 }));
+  },
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'x-api-key', 'x-ingest-secret', 'x-event-id', 'x-idempotency-key', 'x-webhook-timestamp', 'x-ingest-timestamp'],
+  maxAge: 600,
+}));
+
+// Lightweight bounded replay-protection cache (no Redis/external store)
+const REPLAY_TTL_MS = 24 * 60 * 60 * 1000;
+const REPLAY_MAX_KEYS = 2000;
+const MAX_TIMESTAMP_SKEW_MS = Math.max(60, Number(process.env.WEBHOOK_MAX_SKEW_SEC) || 600) * 1000;
+const seenWebhookEvents = new Map();
+
+function pruneReplayCache(nowMs) {
+  for (const [k, exp] of seenWebhookEvents) {
+    if (exp <= nowMs) seenWebhookEvents.delete(k);
+    else break;
+  }
+  while (seenWebhookEvents.size > REPLAY_MAX_KEYS) {
+    const oldestKey = seenWebhookEvents.keys().next().value;
+    if (oldestKey === undefined) break;
+    seenWebhookEvents.delete(oldestKey);
+  }
+}
+
+function parseHeaderTimestampMs(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  if (/^\d{10}$/.test(s)) return Number(s) * 1000;
+  if (/^\d{13}$/.test(s)) return Number(s);
+  const parsed = Date.parse(s);
+  return Number.isFinite(parsed) ? parsed : NaN;
+}
+
+function checkWebhookTimestamp(req) {
+  const hdr = req.headers['x-webhook-timestamp'] || req.headers['x-ingest-timestamp'];
+  if (!hdr) return { ok: true, tsMs: null };
+  const tsMs = parseHeaderTimestampMs(hdr);
+  if (!Number.isFinite(tsMs)) {
+    return { ok: false, status: 400, error: 'Invalid webhook timestamp header' };
+  }
+  if (Math.abs(Date.now() - tsMs) > MAX_TIMESTAMP_SKEW_MS) {
+    return { ok: false, status: 401, error: 'Webhook timestamp outside allowed window' };
+  }
+  return { ok: true, tsMs };
+}
+
+function isDuplicateEvent(eventKey) {
+  const k = String(eventKey || '').trim();
+  if (!k) return false;
+  const now = Date.now();
+  pruneReplayCache(now);
+  const exp = seenWebhookEvents.get(k);
+  return typeof exp === 'number' && exp > now;
+}
+
+function markEventSeen(eventKey) {
+  const k = String(eventKey || '').trim();
+  if (!k) return;
+  const now = Date.now();
+  seenWebhookEvents.set(k, now + REPLAY_TTL_MS);
+  pruneReplayCache(now);
+}
 app.use(express.json({ limit: '256kb' }));
 app.use(express.text({ type: 'text/plain', limit: '256kb' }));
 app.use((req, _res, next) => {
@@ -35,8 +115,8 @@ app.use((err, _req, res, next) => {
 
 function requireApiKey(req, res, next) {
   if (!API_KEY) return next();
-  const provided = req.headers['x-api-key'] || req.query.apiKey;
-  if (provided !== API_KEY) {
+  const provided = String(req.headers['x-api-key'] || req.query.apiKey || '');
+  if (!timingSafeSecretEqual(provided, API_KEY)) {
     return res.status(401).json({ ok: false, error: 'Invalid or missing x-api-key' });
   }
   return next();
@@ -46,7 +126,7 @@ app.get('/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'famapp-gateway',
-    version: '3.4.3',
+    version: '3.4.4',
     time: new Date().toISOString(),
     emailPoller: pollerStatus,
   });
@@ -207,6 +287,12 @@ app.get('/api/orders', requireApiKey, (_req, res) => {
 });
 
 app.post('/api/webhook/notification', requireApiKey, async (req, res) => {
+  const tsCheck = checkWebhookTimestamp(req);
+  if (!tsCheck.ok) return res.status(tsCheck.status).json({ ok: false, error: tsCheck.error });
+  const eventKey = String(req.headers['x-event-id'] || req.headers['x-idempotency-key'] || req.body?.event_id || '').trim();
+  if (eventKey && isDuplicateEvent('notif:' + eventKey)) {
+    return res.status(200).json({ ok: true, duplicate: true, matched: false, reason: 'replay_ignored' });
+  }
   const { title = '', text = '', packageName = '' } = req.body || {};
 
   let parsed = parseFamNotification({ title, text });
@@ -237,6 +323,7 @@ app.post('/api/webhook/notification', requireApiKey, async (req, res) => {
     matchedOrderId: null,
   };
 
+  if (eventKey) markEventSeen('notif:' + eventKey);
   const matchedOrder = matchOrderForTransaction(db, transaction);
   db.transactions.unshift(transaction);
   if (!matchedOrder) {
@@ -310,10 +397,23 @@ app.post('/api/gmail-payment-ingest', async (req, res) => {
   if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
     return res.status(400).json({ ok: false, error: 'JSON object body required' });
   }
-  const { amount, txn_id = null, utr = null, order_ref = null, source_profile = 'unknown', received_at = null } = req.body;
+  const tsCheck = checkWebhookTimestamp(req);
+  if (!tsCheck.ok) return res.status(tsCheck.status).json({ ok: false, error: tsCheck.error });
+
+  const { amount, txn_id = null, utr = null, order_ref = null, source_profile = 'unknown', received_at = null, event_id = null } = req.body;
   const parsedAmount = Number(amount);
   if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
     return res.status(400).json({ ok: false, error: 'Valid positive amount is required' });
+  }
+  if (received_at) {
+    const recvMs = Date.parse(String(received_at));
+    if (!Number.isFinite(recvMs) || recvMs > Date.now() + MAX_TIMESTAMP_SKEW_MS) {
+      return res.status(400).json({ ok: false, error: 'Invalid or future received_at timestamp' });
+    }
+  }
+  const eventKey = String(req.headers['x-event-id'] || req.headers['x-idempotency-key'] || event_id || txn_id || utr || '').trim();
+  if (eventKey && isDuplicateEvent('ingest:' + eventKey)) {
+    return res.status(200).json({ ok: true, duplicate: true, reason: 'replay_ignored' });
   }
 
   const webhookUrl = process.env.SUPABASE_WEBHOOK_URL || 'https://ikrrdcyoeyzwedebgzbn.supabase.co/functions/v1/famapp-payment';
@@ -325,6 +425,8 @@ app.post('/api/gmail-payment-ingest', async (req, res) => {
         'Content-Type': 'application/json',
         'x-ingest-secret': configuredSecret,
         ...(gwKey ? { 'x-gateway-key': gwKey } : {}),
+        ...(eventKey ? { 'x-event-id': eventKey } : {}),
+        ...(tsCheck.tsMs ? { 'x-webhook-timestamp': String(tsCheck.tsMs) } : {}),
       },
       body: JSON.stringify({
         action: 'gmail_ingest',
@@ -338,6 +440,7 @@ app.post('/api/gmail-payment-ingest', async (req, res) => {
       signal: AbortSignal.timeout(15000),
     });
     const data = await resp.json().catch(() => ({ ok: false, error: 'Invalid response from Supabase ingest' }));
+    if (resp.ok && data?.ok && eventKey) markEventSeen('ingest:' + eventKey);
     return res.status(resp.status).json(data);
   } catch (err) {
     return res.status(502).json({ ok: false, error: err?.message || 'Supabase ingest failed' });
@@ -358,6 +461,6 @@ app.use((err, _req, res, _next) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`FamApp Gateway v3.4.3 running on http://0.0.0.0:${PORT}`);
+  console.log(`FamApp Gateway v3.4.4 running on http://0.0.0.0:${PORT}`);
   startEmailPoller({ expiryMinutes: ORDER_EXPIRY_MINUTES });
 });
